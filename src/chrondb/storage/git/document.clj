@@ -28,22 +28,26 @@
             [org.eclipse.jgit.treewalk.filter PathFilter]))
 
 (defn document-path-match?
-  "Check if a path matches a document ID"
+  "Check whether a path IS the document with this ID.
+
+   Every branch compares the whole file name. They used to compare substrings,
+   which made a shorter ID match a longer one: searching for 2 matched
+   test_COLON_12.json, and because the caller takes the first match in tree
+   order, get-document returned a different document with no error at all.
+   Tree order is lexicographic, so test:2 found test:12 while test:1 happened
+   to find itself, which is why this looked intermittent."
   [^String path id table]
   (let [^String encoded-id (path/encode-path id)
-        ^String encoded-table-id (when table (str table "_COLON_" id))
         segments (str/split path #"/")
         ^String file-name (last segments)
         ^String dir-name (if (> (count segments) 1) (nth segments (- (count segments) 2)) "")]
     (or
-     ;; Exact match for encoded ID
-     (.contains path encoded-id)
-     ;; Match for table-prefixed ID
-     (and encoded-table-id (.contains path ^String encoded-table-id))
-     ;; Match for table directory and ID
-     (and table (= table dir-name) (.contains file-name ^String (str id)))
-     ;; Match for path ending with ID.json
-     (.endsWith path (str id ".json")))))
+     ;; The encoded ID is the file name, which covers a table-qualified ID
+     (= file-name (str encoded-id ".json"))
+     ;; A bare ID living in its own table directory
+     (and table (= table dir-name) (= file-name (str table "_COLON_" id ".json")))
+     ;; A bare ID stored without the table prefix in the file name
+     (.endsWith path (str "/" id ".json")))))
 
 (defn find-all-document-paths
   "Find all possible paths for a document by ID"

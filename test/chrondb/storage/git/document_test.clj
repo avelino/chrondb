@@ -115,6 +115,20 @@
 
       (protocol/close storage))))
 
+(deftest test-get-document-does-not-return-a-longer-id
+  (testing "an id that is a digit-wise prefix of another must not return that other document"
+    (let [storage (git-core/create-git-storage test-repo-path)
+          doc-2 {:id "test:2" :name "Document two" :value 2 :_table "test"}
+          doc-12 {:id "test:12" :name "Document twelve" :value 12 :_table "test"}]
+
+      (protocol/save-document storage doc-12)
+      (protocol/save-document storage doc-2)
+
+      (is (= doc-2 (protocol/get-document storage "test:2"))
+          "test:2 must return its own document, not test:12")
+      (is (= doc-12 (protocol/get-document storage "test:12"))
+          "test:12 must keep working"))))
+
 (deftest test-get-documents-by-prefix
   (testing "Get documents by prefix"
     (let [storage (git-core/create-git-storage test-repo-path)
