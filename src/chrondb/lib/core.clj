@@ -76,6 +76,7 @@
           ;; Clean stale locks only when creating new instance
           (locks/clean-stale-locks data-path)
           (locks/clean-stale-locks index-path)
+          (locks/clean-stale-gc-lock data-path)
           (let [repo-exists? (git-repo-exists? data-path)
                 storage (if repo-exists?
                           (git/open-git-storage data-path)

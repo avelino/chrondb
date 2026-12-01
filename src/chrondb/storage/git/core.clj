@@ -20,6 +20,7 @@
             [chrondb.storage.git.document :as document]
             [chrondb.storage.git.history :as history]
             [chrondb.storage.git.remote :as remote]
+            [chrondb.storage.git.vacuum :as vacuum]
             [chrondb.util.logging :as log]
             [clojure.java.io :as io])
   (:import [org.eclipse.jgit.api Git]))
@@ -139,6 +140,7 @@
   ([path data-dir]
    (let [config-map (config/load-config)
          repo (create-repository path)]
+     (vacuum/configure-maintenance! repo)
      (setup-remote-if-configured repo config-map)
      (->GitStorage repo data-dir))))
 
@@ -159,6 +161,8 @@
    (let [config-map (config/load-config)
          dir (io/file path)
          repo (org.eclipse.jgit.storage.file.FileRepositoryBuilder/create dir)]
+     (vacuum/configure-maintenance! repo)
+     (vacuum/maybe-auto-vacuum! repo)
      (setup-remote-if-configured repo config-map)
      (->GitStorage repo data-dir))))
 
