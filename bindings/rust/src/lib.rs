@@ -42,6 +42,17 @@ use std::time::{Duration, Instant};
 use ffi::graal_isolate_t;
 use ffi::graal_isolatethread_t;
 
+/// Calls a symbol an older cached libchrondb may not export.
+///
+/// Expands to the function pointer, or returns early naming the absent symbol
+/// so only the feature being called fails. `ChronDBLib`'s documentation says
+/// why the newer symbols are optional.
+macro_rules! sym {
+    ($lib:expr, $name:ident) => {
+        crate::ffi::ChronDBLib::require($lib.$name, stringify!($name))?
+    };
+}
+
 /// Stack size for the FFI worker thread (64 MB).
 /// GraalVM native-image with Lucene/JGit requires large stack for deep call chains.
 const FFI_THREAD_STACK_SIZE: usize = 64 * 1024 * 1024;
@@ -49,10 +60,11 @@ const FFI_THREAD_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// Global registry for shared workers per path pair.
 /// This ensures multiple ChronDB instances for the same paths share
 /// the same GraalVM isolate, avoiding file lock conflicts.
-static WORKER_REGISTRY: std::sync::OnceLock<Mutex<HashMap<(PathBuf, PathBuf), Weak<SharedWorker>>>> =
-    std::sync::OnceLock::new();
+type WorkerRegistry = Mutex<HashMap<(PathBuf, PathBuf), Weak<SharedWorker>>>;
 
-fn get_worker_registry() -> &'static Mutex<HashMap<(PathBuf, PathBuf), Weak<SharedWorker>>> {
+static WORKER_REGISTRY: std::sync::OnceLock<WorkerRegistry> = std::sync::OnceLock::new();
+
+fn get_worker_registry() -> &'static WorkerRegistry {
     WORKER_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -358,7 +370,7 @@ impl FfiWorkerState {
         let c_branch = Self::optional_cstring(branch)?;
 
         let result = unsafe {
-            (self.lib.chrondb_execute_sql)(
+            (sym!(self.lib, chrondb_execute_sql))(
                 self.thread,
                 self.handle,
                 c_sql.as_ptr() as *mut c_char,
@@ -377,7 +389,7 @@ impl FfiWorkerState {
             CString::new(remote_url).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
 
         let result = unsafe {
-            (self.lib.chrondb_setup_remote)(
+            (sym!(self.lib, chrondb_setup_remote))(
                 self.thread,
                 self.handle,
                 c_url.as_ptr() as *mut c_char,
@@ -391,7 +403,7 @@ impl FfiWorkerState {
     }
 
     fn handle_push(&self) -> Result<serde_json::Value> {
-        let result = unsafe { (self.lib.chrondb_push)(self.thread, self.handle) };
+        let result = unsafe { (sym!(self.lib, chrondb_push))(self.thread, self.handle) };
 
         if result.is_null() {
             return Err(self.last_error_or("push failed"));
@@ -400,7 +412,7 @@ impl FfiWorkerState {
     }
 
     fn handle_pull(&self) -> Result<serde_json::Value> {
-        let result = unsafe { (self.lib.chrondb_pull)(self.thread, self.handle) };
+        let result = unsafe { (sym!(self.lib, chrondb_pull))(self.thread, self.handle) };
 
         if result.is_null() {
             return Err(self.last_error_or("pull failed"));
@@ -409,7 +421,7 @@ impl FfiWorkerState {
     }
 
     fn handle_fetch(&self) -> Result<serde_json::Value> {
-        let result = unsafe { (self.lib.chrondb_fetch)(self.thread, self.handle) };
+        let result = unsafe { (sym!(self.lib, chrondb_fetch))(self.thread, self.handle) };
 
         if result.is_null() {
             return Err(self.last_error_or("fetch failed"));
@@ -418,7 +430,7 @@ impl FfiWorkerState {
     }
 
     fn handle_remote_status(&self) -> Result<serde_json::Value> {
-        let result = unsafe { (self.lib.chrondb_remote_status)(self.thread, self.handle) };
+        let result = unsafe { (sym!(self.lib, chrondb_remote_status))(self.thread, self.handle) };
 
         if result.is_null() {
             return Err(self.last_error_or("remote_status failed"));
@@ -430,7 +442,7 @@ impl FfiWorkerState {
         let c_dir = CString::new(target_dir).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let c_opts = CString::new(options).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let result = unsafe {
-            (self.lib.chrondb_export)(
+            (sym!(self.lib, chrondb_export))(
                 self.thread, self.handle,
                 c_dir.as_ptr() as *mut c_char,
                 c_opts.as_ptr() as *mut c_char,
@@ -444,7 +456,7 @@ impl FfiWorkerState {
         let c_path = CString::new(output_path).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let c_opts = CString::new(options).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let result = unsafe {
-            (self.lib.chrondb_create_backup)(
+            (sym!(self.lib, chrondb_create_backup))(
                 self.thread, self.handle,
                 c_path.as_ptr() as *mut c_char,
                 c_opts.as_ptr() as *mut c_char,
@@ -458,7 +470,7 @@ impl FfiWorkerState {
         let c_path = CString::new(input_path).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let c_opts = CString::new(options).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let result = unsafe {
-            (self.lib.chrondb_restore_backup)(
+            (sym!(self.lib, chrondb_restore_backup))(
                 self.thread, self.handle,
                 c_path.as_ptr() as *mut c_char,
                 c_opts.as_ptr() as *mut c_char,
@@ -472,7 +484,7 @@ impl FfiWorkerState {
         let c_path = CString::new(output_path).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let c_opts = CString::new(options).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let result = unsafe {
-            (self.lib.chrondb_export_snapshot)(
+            (sym!(self.lib, chrondb_export_snapshot))(
                 self.thread, self.handle,
                 c_path.as_ptr() as *mut c_char,
                 c_opts.as_ptr() as *mut c_char,
@@ -486,7 +498,7 @@ impl FfiWorkerState {
         let c_path = CString::new(input_path).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let c_opts = CString::new(options).map_err(|e| ChronDBError::OperationFailed(e.to_string()))?;
         let result = unsafe {
-            (self.lib.chrondb_import_snapshot)(
+            (sym!(self.lib, chrondb_import_snapshot))(
                 self.thread, self.handle,
                 c_path.as_ptr() as *mut c_char,
                 c_opts.as_ptr() as *mut c_char,
@@ -1405,6 +1417,23 @@ mod tests {
     fn test_error_display() {
         let err = ChronDBError::NotFound;
         assert_eq!(err.to_string(), "document not found");
+    }
+
+    #[test]
+    fn require_returns_the_symbol_when_the_library_exports_it() {
+        assert_eq!(
+            crate::ffi::ChronDBLib::require(Some(7u32), "chrondb_export").unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn require_names_the_absent_symbol_and_how_to_refresh_the_library() {
+        let msg = crate::ffi::ChronDBLib::require::<u32>(None, "chrondb_export")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("chrondb_export"), "{msg}");
+        assert!(msg.contains("CHRONDB_LIB_DIR"), "{msg}");
     }
 
     #[test]

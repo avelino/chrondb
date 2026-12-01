@@ -100,11 +100,6 @@ type ChrondbExecuteSqlFn = unsafe extern "C" fn(
     branch: *const c_char,
 ) -> *mut c_char;
 
-type ChrondbOpenPathFn = unsafe extern "C" fn(
-    thread: *mut graal_isolatethread_t,
-    db_path: *const c_char,
-) -> c_int;
-
 type ChrondbFreeStringFn =
     unsafe extern "C" fn(thread: *mut graal_isolatethread_t, ptr: *mut c_char);
 
@@ -172,6 +167,19 @@ type ChrondbImportSnapshotFn = unsafe extern "C" fn(
 ) -> *mut c_char;
 
 /// Holds the dynamically loaded library and function pointers.
+///
+/// The two GraalVM symbols and the eleven core ChronDB ones are resolved
+/// eagerly: every libchrondb ever published exports them, and without them
+/// there is no database to talk to, so failing the load is the honest answer.
+///
+/// Everything added after that first release is resolved into an `Option`. A
+/// cached `~/.chrondb/lib/libchrondb.dylib` is never refreshed once it exists
+/// (`setup::ensure_library_installed` only downloads when the file is absent),
+/// so a months-old one is normal. Resolving those symbols eagerly meant one
+/// absent name failed `load()` for the whole library, and that error is
+/// memoized in `LIBRARY` for the life of the process, so `put`, `get` and
+/// `query` died with it. Now an old dylib still opens and still serves the core
+/// API, and only the newer feature reports itself unavailable, via `require`.
 pub struct ChronDBLib {
     #[allow(dead_code)]
     lib: Library,
@@ -186,26 +194,41 @@ pub struct ChronDBLib {
     pub chrondb_list_by_table: ChrondbListByTableFn,
     pub chrondb_history: ChrondbHistoryFn,
     pub chrondb_query: ChrondbQueryFn,
-    pub chrondb_execute_sql: ChrondbExecuteSqlFn,
-    pub chrondb_open_path: ChrondbOpenPathFn,
+    pub chrondb_execute_sql: Option<ChrondbExecuteSqlFn>,
     pub chrondb_free_string: ChrondbFreeStringFn,
     pub chrondb_last_error: ChrondbLastErrorFn,
-    pub chrondb_setup_remote: ChrondbSetupRemoteFn,
-    pub chrondb_push: ChrondbPushFn,
-    pub chrondb_pull: ChrondbPullFn,
-    pub chrondb_fetch: ChrondbFetchFn,
-    pub chrondb_remote_status: ChrondbRemoteStatusFn,
-    pub chrondb_export: ChrondbExportFn,
-    pub chrondb_create_backup: ChrondbCreateBackupFn,
-    pub chrondb_restore_backup: ChrondbRestoreBackupFn,
-    pub chrondb_export_snapshot: ChrondbExportSnapshotFn,
-    pub chrondb_import_snapshot: ChrondbImportSnapshotFn,
+    pub chrondb_setup_remote: Option<ChrondbSetupRemoteFn>,
+    pub chrondb_push: Option<ChrondbPushFn>,
+    pub chrondb_pull: Option<ChrondbPullFn>,
+    pub chrondb_fetch: Option<ChrondbFetchFn>,
+    pub chrondb_remote_status: Option<ChrondbRemoteStatusFn>,
+    pub chrondb_export: Option<ChrondbExportFn>,
+    pub chrondb_create_backup: Option<ChrondbCreateBackupFn>,
+    pub chrondb_restore_backup: Option<ChrondbRestoreBackupFn>,
+    pub chrondb_export_snapshot: Option<ChrondbExportSnapshotFn>,
+    pub chrondb_import_snapshot: Option<ChrondbImportSnapshotFn>,
 }
 
 // Safety: The library handle and function pointers are safe to share across threads
 // because the underlying GraalVM isolate handles thread safety internally.
 unsafe impl Send for ChronDBLib {}
 unsafe impl Sync for ChronDBLib {}
+
+impl ChronDBLib {
+    /// Unwraps a symbol the loaded library may be too old to export.
+    ///
+    /// Names the symbol and how to refresh the library, because the cause is
+    /// always the same: the cached dylib predates the feature being called.
+    pub fn require<T: Copy>(symbol: Option<T>, name: &str) -> Result<T> {
+        symbol.ok_or_else(|| {
+            ChronDBError::OperationFailed(format!(
+                "{name} is not exported by the loaded libchrondb, which predates this \
+                 feature. Delete the cached library so the crate downloads a current one, \
+                 or point CHRONDB_LIB_DIR at a current build."
+            ))
+        })
+    }
+}
 
 static LIBRARY: OnceLock<std::result::Result<ChronDBLib, String>> = OnceLock::new();
 
@@ -308,13 +331,10 @@ impl ChronDBLib {
                 .get::<ChrondbQueryFn>(b"chrondb_query")
                 .map_err(|e| format!("Symbol chrondb_query not found: {}", e))?;
 
-            let chrondb_execute_sql: ChrondbExecuteSqlFn = *lib
+            let chrondb_execute_sql: Option<ChrondbExecuteSqlFn> = lib
                 .get::<ChrondbExecuteSqlFn>(b"chrondb_execute_sql")
-                .map_err(|e| format!("Symbol chrondb_execute_sql not found: {}", e))?;
-
-            let chrondb_open_path: ChrondbOpenPathFn = *lib
-                .get::<ChrondbOpenPathFn>(b"chrondb_open_path")
-                .map_err(|e| format!("Symbol chrondb_open_path not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
             let chrondb_free_string: ChrondbFreeStringFn = *lib
                 .get::<ChrondbFreeStringFn>(b"chrondb_free_string")
@@ -324,45 +344,49 @@ impl ChronDBLib {
                 .get::<ChrondbLastErrorFn>(b"chrondb_last_error")
                 .map_err(|e| format!("Symbol chrondb_last_error not found: {}", e))?;
 
-            let chrondb_setup_remote: ChrondbSetupRemoteFn = *lib
+            let chrondb_setup_remote: Option<ChrondbSetupRemoteFn> = lib
                 .get::<ChrondbSetupRemoteFn>(b"chrondb_setup_remote")
-                .map_err(|e| format!("Symbol chrondb_setup_remote not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
-            let chrondb_push: ChrondbPushFn = *lib
-                .get::<ChrondbPushFn>(b"chrondb_push")
-                .map_err(|e| format!("Symbol chrondb_push not found: {}", e))?;
+            let chrondb_push: Option<ChrondbPushFn> =
+                lib.get::<ChrondbPushFn>(b"chrondb_push").ok().map(|s| *s);
 
-            let chrondb_pull: ChrondbPullFn = *lib
-                .get::<ChrondbPullFn>(b"chrondb_pull")
-                .map_err(|e| format!("Symbol chrondb_pull not found: {}", e))?;
+            let chrondb_pull: Option<ChrondbPullFn> =
+                lib.get::<ChrondbPullFn>(b"chrondb_pull").ok().map(|s| *s);
 
-            let chrondb_fetch: ChrondbFetchFn = *lib
-                .get::<ChrondbFetchFn>(b"chrondb_fetch")
-                .map_err(|e| format!("Symbol chrondb_fetch not found: {}", e))?;
+            let chrondb_fetch: Option<ChrondbFetchFn> =
+                lib.get::<ChrondbFetchFn>(b"chrondb_fetch").ok().map(|s| *s);
 
-            let chrondb_remote_status: ChrondbRemoteStatusFn = *lib
+            let chrondb_remote_status: Option<ChrondbRemoteStatusFn> = lib
                 .get::<ChrondbRemoteStatusFn>(b"chrondb_remote_status")
-                .map_err(|e| format!("Symbol chrondb_remote_status not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
-            let chrondb_export: ChrondbExportFn = *lib
+            let chrondb_export: Option<ChrondbExportFn> = lib
                 .get::<ChrondbExportFn>(b"chrondb_export")
-                .map_err(|e| format!("Symbol chrondb_export not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
-            let chrondb_create_backup: ChrondbCreateBackupFn = *lib
+            let chrondb_create_backup: Option<ChrondbCreateBackupFn> = lib
                 .get::<ChrondbCreateBackupFn>(b"chrondb_create_backup")
-                .map_err(|e| format!("Symbol chrondb_create_backup not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
-            let chrondb_restore_backup: ChrondbRestoreBackupFn = *lib
+            let chrondb_restore_backup: Option<ChrondbRestoreBackupFn> = lib
                 .get::<ChrondbRestoreBackupFn>(b"chrondb_restore_backup")
-                .map_err(|e| format!("Symbol chrondb_restore_backup not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
-            let chrondb_export_snapshot: ChrondbExportSnapshotFn = *lib
+            let chrondb_export_snapshot: Option<ChrondbExportSnapshotFn> = lib
                 .get::<ChrondbExportSnapshotFn>(b"chrondb_export_snapshot")
-                .map_err(|e| format!("Symbol chrondb_export_snapshot not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
-            let chrondb_import_snapshot: ChrondbImportSnapshotFn = *lib
+            let chrondb_import_snapshot: Option<ChrondbImportSnapshotFn> = lib
                 .get::<ChrondbImportSnapshotFn>(b"chrondb_import_snapshot")
-                .map_err(|e| format!("Symbol chrondb_import_snapshot not found: {}", e))?;
+                .ok()
+                .map(|s| *s);
 
             Ok(ChronDBLib {
                 lib,
@@ -378,7 +402,6 @@ impl ChronDBLib {
                 chrondb_history,
                 chrondb_query,
                 chrondb_execute_sql,
-                chrondb_open_path,
                 chrondb_free_string,
                 chrondb_last_error,
                 chrondb_setup_remote,
@@ -405,7 +428,7 @@ pub fn get_library() -> Result<&'static ChronDBLib> {
     setup::ensure_library_installed()?;
 
     // Then load it
-    let result = LIBRARY.get_or_init(|| ChronDBLib::load());
+    let result = LIBRARY.get_or_init(ChronDBLib::load);
 
     match result {
         Ok(lib) => Ok(lib),

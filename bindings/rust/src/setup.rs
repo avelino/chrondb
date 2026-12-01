@@ -244,7 +244,7 @@ pub fn get_library_dir() -> Option<PathBuf> {
 /// Checks if the library exists in a specific directory.
 /// This is a testable version that doesn't rely on global state.
 #[cfg(test)]
-fn library_exists_in_dir(dir: &PathBuf) -> bool {
+fn library_exists_in_dir(dir: &Path) -> bool {
     let lib_name = get_lib_name();
     dir.join(lib_name).exists()
 }
