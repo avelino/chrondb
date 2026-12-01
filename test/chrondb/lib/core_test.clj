@@ -1,6 +1,7 @@
 (ns chrondb.lib.core-test
   (:require [clojure.test :refer [deftest testing is use-fixtures]]
             [chrondb.lib.core :as lib]
+            [clojure.data.json :as json]
             [clojure.java.io :as io])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -353,3 +354,40 @@
               "remote should be configured after setup"))
         (finally
           (lib/lib-close handle))))))
+
+;; --- Vacuum Operations Tests ---
+
+(deftest test-lib-vacuum-stats
+  (testing "lib-vacuum-stats should report the gate in snake_case"
+    (let [handle (lib/lib-open *test-data-dir* *test-index-dir*)]
+      (try
+        (is (>= handle 0) "handle should be valid")
+        (let [st (json/read-str (lib/lib-vacuum-stats handle) :key-fn keyword)]
+          (is (= "ok" (:type st)) "stats should report ok")
+          (is (contains? st :needs_vacuum) "stats should expose the gate decision")
+          (is (nat-int? (:loose_sample st)) "stats should sample the fanout bucket")
+          (is (nat-int? (:threshold st)) "stats should expose the threshold"))
+        (finally
+          (lib/lib-close handle))))))
+
+(deftest test-lib-vacuum-packs-and-preserves-documents
+  (testing "lib-vacuum should report work and leave every document readable"
+    (let [handle (lib/lib-open *test-data-dir* *test-index-dir*)]
+      (try
+        (is (>= handle 0) "handle should be valid")
+        (doseq [i (range 20)]
+          (lib/lib-put handle (str "audit:" i) (json/write-str {:n i}) nil))
+        (let [res (json/read-str (lib/lib-vacuum handle) :key-fn keyword)]
+          (is (= "ok" (:type res)) "vacuum should report ok")
+          (is (= "ok" (:status res)) "vacuum should not be skipped")
+          (is (nat-int? (:loose_after res)) "vacuum should report loose objects after")
+          (is (nat-int? (:duration_ms res)) "vacuum should report its duration"))
+        (let [docs (json/read-str (lib/lib-list-by-prefix handle "audit:" nil))]
+          (is (= 20 (count docs)) "every document should survive the repack"))
+        (finally
+          (lib/lib-close handle))))))
+
+(deftest test-lib-vacuum-invalid-handle
+  (testing "vacuum entry points with an invalid handle should return nil"
+    (is (nil? (lib/lib-vacuum 99999)) "lib-vacuum should return nil")
+    (is (nil? (lib/lib-vacuum-stats 99999)) "lib-vacuum-stats should return nil")))

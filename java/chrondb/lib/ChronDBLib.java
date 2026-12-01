@@ -37,6 +37,8 @@ public final class ChronDBLib {
     private static IFn libPull;
     private static IFn libFetch;
     private static IFn libRemoteStatus;
+    private static IFn libVacuum;
+    private static IFn libVacuumStats;
     private static IFn libExport;
     private static IFn libCreateBackup;
     private static IFn libRestoreBackup;
@@ -64,6 +66,8 @@ public final class ChronDBLib {
             libPull = Clojure.var("chrondb.lib.core", "lib-pull");
             libFetch = Clojure.var("chrondb.lib.core", "lib-fetch");
             libRemoteStatus = Clojure.var("chrondb.lib.core", "lib-remote-status");
+            libVacuum = Clojure.var("chrondb.lib.core", "lib-vacuum");
+            libVacuumStats = Clojure.var("chrondb.lib.core", "lib-vacuum-stats");
             libExport = Clojure.var("chrondb.lib.core", "lib-export");
             libCreateBackup = Clojure.var("chrondb.lib.core", "lib-create-backup");
             libRestoreBackup = Clojure.var("chrondb.lib.core", "lib-restore-backup");
@@ -383,6 +387,40 @@ public final class ChronDBLib {
                 return toCString((String) result);
             }
             lastError = ("remote_status returned null");
+            return WordFactory.nullPointer();
+        } catch (Exception e) {
+            lastError = (e.getMessage());
+            return WordFactory.nullPointer();
+        }
+    }
+
+    // --- Maintenance ---
+
+    @CEntryPoint(name = "chrondb_vacuum")
+    public static CCharPointer vacuum(IsolateThread thread, int handle) {
+        try {
+            ensureInitialized();
+            Object result = libVacuum.invoke(handle);
+            if (result instanceof String) {
+                return toCString((String) result);
+            }
+            lastError = ("vacuum returned null");
+            return WordFactory.nullPointer();
+        } catch (Exception e) {
+            lastError = (e.getMessage());
+            return WordFactory.nullPointer();
+        }
+    }
+
+    @CEntryPoint(name = "chrondb_vacuum_stats")
+    public static CCharPointer vacuumStats(IsolateThread thread, int handle) {
+        try {
+            ensureInitialized();
+            Object result = libVacuumStats.invoke(handle);
+            if (result instanceof String) {
+                return toCString((String) result);
+            }
+            lastError = ("vacuum_stats returned null");
             return WordFactory.nullPointer();
         } catch (Exception e) {
             lastError = (e.getMessage());

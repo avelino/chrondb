@@ -228,11 +228,11 @@
 
    Deliberately does NOT write gc.pruneexpire. Setting it to never looks like
    the right way to stop a later gc from loosening packed objects again, but
-   JGit 6.7 cannot represent it: GC.getExpireDate calls Instant.toEpochMilli on
-   the parsed value and throws ArithmeticException: long overflow, which breaks
-   every other caller of a bare .gc(), backup/archive.clj among them. vacuum!
-   passes setExpire explicitly on each call instead, which is what actually
-   disarms pruning and leaves unrelated callers alone.
+   JGit cannot represent that value, verified on 7.8.0: GC.getExpireDate calls
+   Instant.toEpochMilli on it and throws ArithmeticException: long overflow,
+   which breaks every other caller of a bare .gc(), backup/archive.clj among
+   them. vacuum! passes setExpire explicitly on each call instead, which is
+   what actually disarms pruning and leaves unrelated callers alone.
 
    Returns true when something was written."
   [^Repository repo]

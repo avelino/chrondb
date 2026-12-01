@@ -10,6 +10,7 @@
   (:require [chrondb.config :as config]
             [chrondb.storage.git.core :as git]
             [chrondb.storage.git.remote :as remote]
+            [chrondb.storage.git.vacuum :as vacuum]
             [chrondb.storage.protocol :as storage]
             [chrondb.index.lucene :as lucene]
             [chrondb.index.protocol :as index]
@@ -518,6 +519,52 @@
       (let [repo (:repository storage)
             configured? (remote/remote-configured? repo "origin")]
         (json/write-str {:type "ok" :configured configured?})))
+    (catch Throwable e
+      (json/write-str {:type "error"
+                       :message (.getMessage e)}))))
+
+;; --- Maintenance Operations ---
+
+(defn- vacuum-json
+  "Renders a vacuum result under the FFI's JSON contract: type ok plus the
+   result's own keys in snake_case, which is the casing every C consumer reads."
+  [result]
+  (json/write-str
+   (into {:type "ok"}
+         (map (fn [[k v]]
+                [(str/replace (name k) "-" "_")
+                 (if (keyword? v) (name v) v)]))
+         result)))
+
+(defn lib-vacuum
+  "Repacks the store losslessly and drops the loose copies the new pack holds.
+   Deletes nothing. Blocks for as long as the repack takes, which on a
+   neglected store is minutes.
+   Returns a JSON string:
+   - Success: {\"type\":\"ok\",\"status\":\"ok\",\"packs\":1,\"loose_after\":...}
+   - Skipped: {\"type\":\"ok\",\"status\":\"skipped\",\"reason\":\"in-progress\"}
+   - Error: {\"type\":\"error\",\"message\":\"...\"}
+   Returns nil if handle is invalid."
+  [handle]
+  (try
+    (when-let [{:keys [storage]} (get @handle-registry handle)]
+      (vacuum-json (vacuum/vacuum! (:repository storage))))
+    (catch Throwable e
+      (json/write-str {:type "error"
+                       :message (.getMessage e)}))))
+
+(defn lib-vacuum-stats
+  "Returns the store's packing state without touching it.
+   Samples one of the 256 object fanout buckets, so it stays cheap on a store
+   with hundreds of thousands of loose objects.
+   Returns a JSON string:
+   - {\"type\":\"ok\",\"loose_sample\":...,\"needs_vacuum\":true/false,...}
+   - Error: {\"type\":\"error\",\"message\":\"...\"}
+   Returns nil if handle is invalid."
+  [handle]
+  (try
+    (when-let [{:keys [storage]} (get @handle-registry handle)]
+      (vacuum-json (vacuum/stats (:repository storage))))
     (catch Throwable e
       (json/write-str {:type "error"
                        :message (.getMessage e)}))))

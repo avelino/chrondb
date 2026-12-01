@@ -155,6 +155,12 @@ enum FfiCommand {
         options: String,
         reply: Sender<Result<serde_json::Value>>,
     },
+    Vacuum {
+        reply: Sender<Result<serde_json::Value>>,
+    },
+    VacuumStats {
+        reply: Sender<Result<serde_json::Value>>,
+    },
     Shutdown,
 }
 
@@ -505,6 +511,24 @@ impl FfiWorkerState {
             )
         };
         if result.is_null() { return Err(self.last_error_or("import_snapshot failed")); }
+        self.parse_string_result(result)
+    }
+
+    fn handle_vacuum(&self) -> Result<serde_json::Value> {
+        let result = unsafe { (sym!(self.lib, chrondb_vacuum))(self.thread, self.handle) };
+
+        if result.is_null() {
+            return Err(self.last_error_or("vacuum failed"));
+        }
+        self.parse_string_result(result)
+    }
+
+    fn handle_vacuum_stats(&self) -> Result<serde_json::Value> {
+        let result = unsafe { (sym!(self.lib, chrondb_vacuum_stats))(self.thread, self.handle) };
+
+        if result.is_null() {
+            return Err(self.last_error_or("vacuum_stats failed"));
+        }
         self.parse_string_result(result)
     }
 
@@ -881,6 +905,14 @@ impl ChronDB {
                 let result = state.handle_import_snapshot(&input_path, &options);
                 let _ = reply.send(result);
             }
+            FfiCommand::Vacuum { reply } => {
+                let result = state.handle_vacuum();
+                let _ = reply.send(result);
+            }
+            FfiCommand::VacuumStats { reply } => {
+                let result = state.handle_vacuum_stats();
+                let _ = reply.send(result);
+            }
             FfiCommand::Shutdown => return true,
         }
         false
@@ -990,6 +1022,12 @@ impl ChronDB {
             FfiCommand::RestoreBackup { reply, .. } => { let _ = reply.send(Err(err)); }
             FfiCommand::ExportSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
             FfiCommand::ImportSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
+            FfiCommand::Vacuum { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            FfiCommand::VacuumStats { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
             FfiCommand::Shutdown => {}
         }
     }
@@ -1355,6 +1393,49 @@ impl ChronDB {
             .map_err(|_| ChronDBError::OperationFailed("worker thread died".to_string()))?
     }
 
+    /// Repacks the repository's loose objects into a single packfile.
+    ///
+    /// **This blocks for minutes.** Measured: 332 s on an 8.1 GB store, which it
+    /// shrank to 38 MB. Every ChronDB operation on the same
+    /// `(data_path, index_path)` pair shares one worker thread, so every other
+    /// call - including `get` - queues behind it for the whole run. Never put it
+    /// on a request path; run it from a maintenance job.
+    ///
+    /// Deletes nothing: pruning is disarmed, so unreachable objects survive.
+    /// Returns a JSON value with `{"type":"ok", ...}` carrying the object counts,
+    /// or `{"type":"ok","status":"skipped","reason":"..."}` when another process
+    /// holds the object store.
+    pub fn vacuum(&self) -> Result<serde_json::Value> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+
+        self.shared
+            .sender
+            .send(FfiCommand::Vacuum { reply: reply_tx })
+            .map_err(|_| ChronDBError::OperationFailed("worker thread died".to_string()))?;
+
+        reply_rx
+            .recv()
+            .map_err(|_| ChronDBError::OperationFailed("worker thread died".to_string()))?
+    }
+
+    /// Reports whether the repository would benefit from a [`ChronDB::vacuum`].
+    ///
+    /// Cheap: it samples one object directory instead of walking the store, so
+    /// it is safe to call on a schedule. Returns a JSON value with
+    /// `{"type":"ok","needs_vacuum":true|false, ...}`.
+    pub fn vacuum_stats(&self) -> Result<serde_json::Value> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+
+        self.shared
+            .sender
+            .send(FfiCommand::VacuumStats { reply: reply_tx })
+            .map_err(|_| ChronDBError::OperationFailed("worker thread died".to_string()))?;
+
+        reply_rx
+            .recv()
+            .map_err(|_| ChronDBError::OperationFailed("worker thread died".to_string()))?
+    }
+
     /// Returns the last error message from the native library, if any.
     pub fn last_error(&self) -> Option<String> {
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -1434,6 +1515,33 @@ mod tests {
             .to_string();
         assert!(msg.contains("chrondb_export"), "{msg}");
         assert!(msg.contains("CHRONDB_LIB_DIR"), "{msg}");
+    }
+
+    #[test]
+    fn require_names_the_absent_vacuum_symbols() {
+        for name in ["chrondb_vacuum", "chrondb_vacuum_stats"] {
+            let msg = crate::ffi::ChronDBLib::require::<u32>(None, name)
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains("CHRONDB_LIB_DIR"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn reply_error_answers_queued_vacuum_commands() {
+        let (vacuum_tx, vacuum_rx) = mpsc::channel();
+        ChronDB::reply_error(FfiCommand::Vacuum { reply: vacuum_tx }, "db unavailable");
+        let err = vacuum_rx.recv().unwrap().unwrap_err().to_string();
+        assert!(err.contains("db unavailable"), "{err}");
+
+        let (stats_tx, stats_rx) = mpsc::channel();
+        ChronDB::reply_error(
+            FfiCommand::VacuumStats { reply: stats_tx },
+            "db unavailable",
+        );
+        let err = stats_rx.recv().unwrap().unwrap_err().to_string();
+        assert!(err.contains("db unavailable"), "{err}");
     }
 
     #[test]

@@ -166,6 +166,12 @@ type ChrondbImportSnapshotFn = unsafe extern "C" fn(
     options_json: *const c_char,
 ) -> *mut c_char;
 
+type ChrondbVacuumFn =
+    unsafe extern "C" fn(thread: *mut graal_isolatethread_t, handle: c_int) -> *mut c_char;
+
+type ChrondbVacuumStatsFn =
+    unsafe extern "C" fn(thread: *mut graal_isolatethread_t, handle: c_int) -> *mut c_char;
+
 /// Holds the dynamically loaded library and function pointers.
 ///
 /// The two GraalVM symbols and the eleven core ChronDB ones are resolved
@@ -207,6 +213,8 @@ pub struct ChronDBLib {
     pub chrondb_restore_backup: Option<ChrondbRestoreBackupFn>,
     pub chrondb_export_snapshot: Option<ChrondbExportSnapshotFn>,
     pub chrondb_import_snapshot: Option<ChrondbImportSnapshotFn>,
+    pub chrondb_vacuum: Option<ChrondbVacuumFn>,
+    pub chrondb_vacuum_stats: Option<ChrondbVacuumStatsFn>,
 }
 
 // Safety: The library handle and function pointers are safe to share across threads
@@ -388,6 +396,16 @@ impl ChronDBLib {
                 .ok()
                 .map(|s| *s);
 
+            let chrondb_vacuum: Option<ChrondbVacuumFn> = lib
+                .get::<ChrondbVacuumFn>(b"chrondb_vacuum")
+                .ok()
+                .map(|s| *s);
+
+            let chrondb_vacuum_stats: Option<ChrondbVacuumStatsFn> = lib
+                .get::<ChrondbVacuumStatsFn>(b"chrondb_vacuum_stats")
+                .ok()
+                .map(|s| *s);
+
             Ok(ChronDBLib {
                 lib,
                 graal_create_isolate,
@@ -414,6 +432,8 @@ impl ChronDBLib {
                 chrondb_restore_backup,
                 chrondb_export_snapshot,
                 chrondb_import_snapshot,
+                chrondb_vacuum,
+                chrondb_vacuum_stats,
             })
         }
     }
