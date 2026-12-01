@@ -242,23 +242,34 @@
 
 ;; --- maintenance config and the auto gate ---
 
-(deftest configure-maintenance-writes-the-knobs
+(deftest configure-maintenance-seeds-the-mode
   (let [storage (fresh-storage)
         repo (:repository storage)
         config (.getConfig repo)]
-    (testing "creating a store leaves pruning disarmed and the mode explicit"
-      (is (= "never" (.getString config "gc" nil "pruneexpire")))
+    (testing "creating a store makes the knob discoverable"
       (is (= "off" (.getString config "chrondb" "vacuum" "mode"))))
     (testing "a second call writes nothing"
       (is (false? (vacuum/configure-maintenance! repo))))
     (testing "an operator's explicit mode is never clobbered"
       (set-config! repo "chrondb" "vacuum" "mode" "auto")
       (vacuum/configure-maintenance! repo)
-      (is (= "auto" (.getString (.getConfig repo) "chrondb" "vacuum" "mode"))))
-    (testing "pruneexpire is restored when something unset it"
-      (doto config (.unset "gc" nil "pruneexpire") (.save))
-      (is (true? (vacuum/configure-maintenance! repo)))
-      (is (= "never" (.getString (.getConfig repo) "gc" nil "pruneexpire"))))))
+      (is (= "auto" (.getString (.getConfig repo) "chrondb" "vacuum" "mode"))))))
+
+(deftest gc-pruneexpire-is-deliberately-never-written
+  (testing "JGit 6.7 overflows on it and breaks every other caller of .gc()"
+    (let [storage (fresh-storage)
+          repo (:repository storage)]
+      (is (nil? (.getString (.getConfig repo) "gc" nil "pruneexpire"))))))
+
+(deftest a-bare-gc-still-works-on-a-managed-store
+  (testing "regression: backup/archive.clj:98 calls .gc() with no expire set"
+    (let [storage (fresh-storage)
+          repo (:repository storage)]
+      (save-docs! storage 10)
+      (is (some? (-> (org.eclipse.jgit.api.Git/wrap repo)
+                     (.gc)
+                     (.setAggressive false)
+                     (.call)))))))
 
 (deftest configure-maintenance-runs-on-open-not-only-on-create
   (testing "both production stores were opened and never created"
@@ -268,13 +279,11 @@
       ;; simulate a store that predates this feature
       (let [stale (org.eclipse.jgit.storage.file.FileRepositoryBuilder/create repo-dir)]
         (doto (.getConfig stale)
-          (.unset "gc" nil "pruneexpire")
           (.unsetSection "chrondb" "vacuum")
           (.save))
         (.close stale))
       (let [reopened (git-core/open-git-storage test-repo-path)
             config (.getConfig (:repository reopened))]
-        (is (= "never" (.getString config "gc" nil "pruneexpire")))
         (is (= "off" (.getString config "chrondb" "vacuum" "mode")))))))
 
 (deftest auto-gate-is-disabled-by-default

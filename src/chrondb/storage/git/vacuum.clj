@@ -218,30 +218,29 @@
       default-ceiling))
 
 (defn configure-maintenance!
-  "Writes the repository's maintenance settings, idempotently.
+  "Seeds chrondb.vacuum.mode to off when the repository has no value for it,
+   so the knob is discoverable in git config. An operator who chose auto keeps
+   it: the key is only ever written when absent.
 
-   gc.pruneexpire is forced to never, because JGit's default would loosen
-   packed objects again on the second vacuum, undoing the first.
-
-   chrondb.vacuum.mode is seeded to off only when absent: an operator who chose
-   auto must not have it reset on the next open.
-
-   Must be called on open as well as on create: configure-repository only runs
-   from create-repository, so a store that already exists would otherwise never
+   Must be called on open as well as on create, because configure-repository
+   only runs from create-repository and an existing store would otherwise never
    see a new setting.
+
+   Deliberately does NOT write gc.pruneexpire. Setting it to never looks like
+   the right way to stop a later gc from loosening packed objects again, but
+   JGit 6.7 cannot represent it: GC.getExpireDate calls Instant.toEpochMilli on
+   the parsed value and throws ArithmeticException: long overflow, which breaks
+   every other caller of a bare .gc(), backup/archive.clj among them. vacuum!
+   passes setExpire explicitly on each call instead, which is what actually
+   disarms pruning and leaves unrelated callers alone.
 
    Returns true when something was written."
   [^Repository repo]
-  (let [config (.getConfig repo)
-        prune-ok? (= "never" (.getString config "gc" nil "pruneexpire"))
-        mode-set? (some? (.getString config "chrondb" "vacuum" "mode"))]
-    (if (and prune-ok? mode-set?)
+  (let [config (.getConfig repo)]
+    (if (some? (.getString config "chrondb" "vacuum" "mode"))
       false
       (do
-        (when-not prune-ok?
-          (.setString config "gc" nil "pruneexpire" "never"))
-        (when-not mode-set?
-          (.setString config "chrondb" "vacuum" "mode" "off"))
+        (.setString config "chrondb" "vacuum" "mode" "off")
         (.save config)
         true))))
 
