@@ -651,6 +651,31 @@ When modifying:
 - **Configuration**: Update `config.example.edn` and `docs/quickstart.md`
 - **Bindings**: Update `docs/bindings/{python,rust,ruby,nodejs}.md` and `docs/bindings/overview.md`
 - **Export tool**: Update `docs/operations.md`
+- **Vacuum/maintenance**: Update `docs/operations.md` and the `chrondb.vacuum.*` keys in `docs/configuration.md`
+- **New page under `docs/`**: Also add it to `docs/SUMMARY.md`, or it is invisible on the site
+
+### Release history
+
+Two files carry the user-facing history and both are part of the change, not of
+the release:
+
+- `CHANGELOG.md`: add a bullet under `## [Unreleased]` in the same change that
+  ships the behavior. Format is [keepachangelog](http://keepachangelog.com/):
+  terse bullets under Added, Changed, Fixed or Removed.
+- `docs/releases/next.md`: the richer notes for the upcoming release, grouped by
+  feature area, with issue and PR links.
+
+Skip both only when nothing reaches a user: formatting, lint, test-only changes,
+CI plumbing, refactors with no observable effect.
+
+This discipline exists because it was absent. The changelog sat on the Clojure
+template's 2019 boilerplate through 330 commits while `docs/releases/next.md`
+still called itself "Version 0.1.0", and reconstructing that from the log cost
+far more than writing each entry would have.
+
+The `release-docs` agent in `.claude/agents/` does this work, including the
+five files that carry a version number on a release cut. Dispatch it after
+landing a user-visible change, or before tagging.
 
 ## Resources
 

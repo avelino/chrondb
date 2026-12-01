@@ -342,6 +342,36 @@ Returns whether a remote repository is configured.
 
 ---
 
+### `vacuum(&self) -> Result<serde_json::Value>`
+
+Repacks the store's loose git objects into a packfile. Deletes nothing, because
+pruning is disarmed on every call, so unreachable objects survive it.
+
+Blocks for as long as the repack takes, which on a large store is minutes: one
+8.1 GB store took 332 seconds and came out at 38 MB. Every other operation on
+the same `(data_path, index_path)` pair queues behind it.
+
+**Returns:** `{"type":"ok","status":"ok","packs":2,"loose_before":45,"loose_after":0,"bytes_before":6024,"bytes_after":0,"duration_ms":73}`.
+
+**Errors:** `OperationFailed(reason)`. A cached library older than this feature
+fails here naming the absent symbol, while the rest of the API keeps working.
+See [Native shared library](#native-shared-library) for refreshing it.
+
+---
+
+### `vacuum_stats(&self) -> Result<serde_json::Value>`
+
+Reports whether the store needs a vacuum, without changing anything. Reads one
+of git's 256 fanout buckets and scales it, so the call stays cheap on a large
+store.
+
+**Returns:** `{"type":"ok","loose_sample":0,"loose_estimate":0,"packs":0,"gc_auto":6700,"threshold":27,"needs_vacuum":false}`.
+Unlike `vacuum`, the reply carries no `status` key.
+
+**Errors:** `OperationFailed(reason)`
+
+---
+
 ### `last_error(&self) -> Option<String>`
 
 Returns the last error message from the native library, if any.

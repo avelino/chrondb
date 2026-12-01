@@ -122,6 +122,31 @@ Configuration for different protocols:
 (def cfg (config/load-config {:logging {:level :debug}}))
 ```
 
+## Repository maintenance
+
+These keys live in each repository's own git config, not in the EDN
+configuration file, because they describe one store rather than the server.
+Read and write them with `git config` inside the data directory:
+
+```bash
+cd /path/to/chrondb/data
+git config chrondb.vacuum.mode auto
+git config chrondb.vacuum.ceiling 100000
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `chrondb.vacuum.mode` | `off` | `auto` lets the store repack loose objects when it opens and has crossed the threshold. `off` means it never repacks itself. |
+| `chrondb.vacuum.ceiling` | `50000` | Above this many estimated loose objects the automatic path refuses and logs the command to run by hand, rather than blocking the open for minutes. |
+| `gc.auto` | `6700` | Git's own key. Divided by the 256-way fanout it sets the per-bucket threshold, so the default fires at 27 loose objects in the sampled bucket. |
+
+A store opened for the first time gets `chrondb.vacuum.mode = off` written for
+it, so the key is discoverable in `git config`. A store that already has a
+value keeps it: the key is only ever written when absent.
+
+See [Vacuum](operations.md#vacuum) for what the operation does and how long to
+expect it to take.
+
 ## Best Practices
 
 1. **Development Environment**:

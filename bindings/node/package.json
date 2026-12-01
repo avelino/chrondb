@@ -1,6 +1,6 @@
 {
   "name": "chrondb",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Node.js client for ChronDB — a time-traveling key/value database",
   "main": "index.js",
   "types": "index.d.ts",

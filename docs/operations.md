@@ -217,6 +217,39 @@ This operation:
 - Rebuilds indices to improve search performance
 - Optimizes the internal structure
 
+### Vacuum
+
+Every write leaves loose git objects behind. They cost disk and slow later
+reads, because git opens them one file at a time instead of seeking into a
+packfile. Vacuum repacks them.
+
+Vacuum deletes nothing. Pruning is disarmed on each call, so unreachable
+objects survive it and history stays intact. It reclaims the space that loose
+objects waste, not the space that history occupies.
+
+Two keys in the repository's git config control the automatic path. Both are
+documented under [Repository maintenance](configuration.md#repository-maintenance):
+
+- `chrondb.vacuum.mode` defaults to `off`, so no store ever repacks itself.
+  Set it to `auto` to let a store vacuum when it opens and has crossed the
+  threshold.
+- `chrondb.vacuum.ceiling` defaults to `50000` loose objects. Above that the
+  automatic path refuses and logs the command to run by hand, instead of
+  blocking a store open for minutes.
+
+The threshold is `gc.auto` divided by git's 256-way fanout, so the default
+`gc.auto` of 6700 fires a vacuum once one sampled bucket holds 27 loose
+objects. Sampling a single bucket rather than all 256 is what keeps the check
+cheap enough to run on every open.
+
+Expect it to be slow on a large store. One 8.1 GB store took 332 seconds to
+repack, and came out at 38 MB. Every operation against that store waits for the
+vacuum to finish, so run it when the wait is acceptable.
+
+Ask before you act: `vacuum_stats()` reports `loose_sample`, `loose_estimate`,
+`packs`, the `threshold` in force and whether the store `needs_vacuum`, without
+changing anything.
+
 ### Background Reindexing
 
 ChronDB mantém o índice Lucene sincronizado através de uma tarefa de reindexação em segundo plano. Sempre que `chrondb server` é iniciado, um processo assíncrono percorre commits existentes para garantir que documentos antigos também estejam presentes nos novos índices Lucene. A tarefa roda sem bloquear gravações ou leituras e respeita a ordem cronológica: novas confirmações continuam chegando enquanto a reindexação prossegue.
@@ -247,7 +280,9 @@ ChronDB will grow over time due to the historical storage nature. Monitor disk u
 
 ## FFI / Language Bindings
 
-Export and backup operations are available in all language bindings (Python, Rust, Ruby, Node.js).
+Export and backup operations are available in all language bindings (Python, Rust,
+Ruby, Node.js). Vacuum reached the Rust binding first and is not in the others
+yet.
 
 ### Available Methods
 
@@ -258,5 +293,7 @@ Export and backup operations are available in all language bindings (Python, Rus
 | Restore backup | `restore_backup()` | `restore_backup()` | `restore_backup()` | `restoreBackup()` |
 | Export snapshot | `export_snapshot()` | `export_snapshot()` | `export_snapshot()` | `exportSnapshot()` |
 | Import snapshot | `import_snapshot()` | `import_snapshot()` | `import_snapshot()` | `importSnapshot()` |
+| Vacuum | — | `vacuum()` | — | — |
+| Vacuum stats | — | `vacuum_stats()` | — | — |
 
 See the individual [binding documentation](bindings/overview.md) for detailed usage examples.
