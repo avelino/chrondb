@@ -23,7 +23,27 @@
             [chrondb.storage.git.vacuum :as vacuum]
             [chrondb.util.logging :as log]
             [clojure.java.io :as io])
-  (:import [org.eclipse.jgit.api Git]))
+  (:import [org.eclipse.jgit.api Git]
+           [org.eclipse.jgit.lib Repository]))
+
+(defn head-commit-id
+  "The commit id `branch` points at, as a 40-character string, or nil when the
+  storage has no such branch yet or cannot answer at all.
+
+  One ref lookup summarises the entire content of the store: nothing can change
+  a document without moving this id. That makes it the cheap way to ask whether
+  anything derived from the store, such as the Lucene index, is still current.
+  An in-memory storage has no repository and answers nil, which callers must
+  read as \"cannot tell\" rather than \"unchanged\"."
+  ([storage] (head-commit-id storage nil))
+  ([storage branch]
+   (try
+     (when-let [^Repository repo (:repository storage)]
+       (when-let [head (.resolve repo (str (or branch "main") "^{commit}"))]
+         (.getName head)))
+     (catch Exception e
+       (log/log-warn (str "Could not resolve the head commit: " (.getMessage e)))
+       nil))))
 
 (defn ensure-directory
   "Creates a directory if it doesn't exist.

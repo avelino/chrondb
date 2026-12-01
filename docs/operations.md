@@ -205,11 +205,21 @@ As respostas retornam status HTTP e o manifesto com checksum, refs inclusas e ti
 
 ### Compaction
 
-To optimize performance and space usage:
+ChronDB repacks a store on its own when it is opened, under
+`chrondb.vacuum.mode`. To do it by hand, use Git directly against the data
+directory:
 
+```bash
+git --git-dir=data gc --no-prune
 ```
-java -jar chrondb.jar --command compact
-```
+
+`--no-prune` is what keeps this lossless, and it is exactly what ChronDB's own
+pass does: repack, then drop the loose copies the new pack already holds. No
+object is deleted.
+
+> There is no `chrondb` subcommand for this. Earlier revisions of this page
+> showed `java -jar chrondb.jar --command compact`; no `--command` option has
+> ever existed.
 
 This operation:
 
@@ -268,11 +278,15 @@ ChronDB mantém o índice Lucene sincronizado através de uma tarefa de reindexa
 
 ### Branch Management
 
-Unused branches can be removed:
+Unused branches can be removed with Git, against the data directory:
 
+```bash
+git --git-dir=data branch -D test-branch
 ```
-java -jar chrondb.jar --command remove-branch --name test-branch
-```
+
+> There is no `chrondb` subcommand for this either. Deleting a branch discards
+> every commit only it reached, so the documents on it are gone: this is one of
+> the few lossy operations on a ChronDB store.
 
 ### Disk Space Monitoring
 

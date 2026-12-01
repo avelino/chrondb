@@ -90,12 +90,13 @@ No space left on device
 Every write creates a Git commit. Over time, history accumulates. To reclaim space:
 
 ```bash
-# Run Git garbage collection via ChronDB
-java -jar chrondb.jar --command compact
-
-# Or manually in the data directory
-cd data/ && git gc --aggressive
+# Repack losslessly: drops loose copies the new pack holds, deletes nothing
+git --git-dir=data gc --no-prune
 ```
+
+This is the same pass ChronDB runs when it opens a store under
+`chrondb.vacuum.mode`. Leave out `--no-prune` and Git starts deleting
+unreachable objects, which on a ChronDB store means discarding history.
 
 Monitor disk usage proactively:
 
@@ -249,7 +250,7 @@ If SQL queries or search operations are slow:
 
 1. Check for large WAL backlogs: `chrondb_wal_pending_entries` should be near 0
 2. Check for many concurrent connections: `chrondb_active_connections`
-3. Run compaction to optimize Git storage: `java -jar chrondb.jar --command compact`
+3. Repack the Git storage: `git --git-dir=data gc --no-prune`
 4. Consider increasing the JVM heap if usage is consistently above 85%
 
 ---

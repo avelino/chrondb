@@ -14,6 +14,59 @@ and worth reading, not because you could ever have run them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening a store no longer re-indexes documents that are already indexed. A
+  Lucene commit now records the storage head the index was built from, and a
+  pass whose head still matches is skipped after one ref lookup. Before this,
+  every process that opened a store rebuilt the whole index: on a store of
+  211.150 documents the pass wrote 2.133 Lucene segments a minute, grew the
+  index from 98 MB to 332 MB, and never finished, so `open` never returned and
+  the service never bound its port.
+- Index population writes one Lucene commit instead of one per document, and no
+  longer reopens a `DirectoryReader` per document without closing the previous
+  one. That reader leak is what made the pass quadratic in document count and
+  pinned deleted segments on disk.
+- Index population replaces the index rather than updating it document by
+  document, so a document deleted from storage no longer stays in the index
+  forever.
+- A failed `create-lucene-index` closes the `Directory` it opened. Each failed
+  open used to leak a file handle, and a caller that retried leaked one per
+  attempt.
+- A second process on the same index path is now reported as what it is. Lucene
+  allows one writer per index, and that failure used to surface as "check that
+  the paths are valid and writable", which points at permissions.
+- The above-ceiling vacuum warning named `chrondb vacuum <path>`, a command no
+  ChronDB CLI has ever had. It now names `git --git-dir=<path> gc --no-prune`,
+  which is what the automatic pass does.
+- The Rust binding stopped reusing a stale native library. It decided whether to
+  download by checking only that a file existed, so raising the `chrondb`
+  dependency kept loading whatever was already in `~/.chrondb/lib`. An install
+  now records the version and platform it wrote, and a cache that does not match
+  the crate is replaced. A `CHRONDB_LIB_DIR` the operator set is left alone, and
+  a `-dev` build is always refreshed because the rolling `latest` release moves
+  under a fixed label.
+- The Rust binding no longer reinstalls the leftovers of an interrupted
+  download. The extraction directory is cleared before use, and the archive's
+  nested layout is preferred over a file sitting at the extraction root, which
+  used to win and be reinstalled under a "Library installed successfully!"
+  message. The build script, which handled only the nested layout and copied
+  nothing for a flat archive while reporting success, now handles both and fails
+  loudly when the library does not land.
+
+### Changed
+
+- `ensure-index-populated` takes a `:head` option and returns
+  `{:status :up-to-date}` or `{:status :populated :indexed n}`. A nil `:head`
+  rebuilds, so a storage that cannot report one keeps the previous behavior.
+- `chrondb.storage.git.core/head-commit-id` returns the commit id a branch
+  points at, which summarises the whole content of a store in one string.
+- `docs/operations.md` and `docs/troubleshooting.md` no longer document
+  `--command compact` or `--command remove-branch`. No `--command` option has
+  ever existed. The compaction guidance also dropped `git gc --aggressive`,
+  which prunes unreachable objects and therefore discards history on a ChronDB
+  store.
+
 ## [0.3.0] - 2026-12-01
 
 The first published versioned release. Everything in the sections below it

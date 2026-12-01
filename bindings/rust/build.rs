@@ -6,7 +6,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Standard location for ChronDB shared library: ~/.chrondb/lib/
 fn chrondb_home_lib_dir() -> Option<PathBuf> {
@@ -22,20 +22,34 @@ fn get_lib_name(target_os: &str) -> &'static str {
     }
 }
 
+// The stamp format is shared with `src/setup.rs`. A format that drifted between
+// the two would make one of them always wrong about what is installed.
+include!("src/install_stamp.rs");
+
+/// The release artifact's platform label for the target being built, or `None`
+/// when no library is published for it.
+fn platform_for_target() -> Option<&'static str> {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").ok()?;
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").ok()?;
+    match (target_os.as_str(), target_arch.as_str()) {
+        ("linux", "x86_64") => Some("linux-x86_64"),
+        ("linux", "aarch64") => Some("linux-aarch64"),
+        ("macos", "x86_64") => Some("macos-x86_64"),
+        ("macos", "aarch64") => Some("macos-aarch64"),
+        _ => None,
+    }
+}
+
 fn download_library(lib_dir: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let target_os = env::var("CARGO_CFG_TARGET_OS")?;
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH")?;
     let pkg_version = env::var("CARGO_PKG_VERSION")?;
+    let lib_name = get_lib_name(&target_os);
 
-    let platform = match (target_os.as_str(), target_arch.as_str()) {
-        ("linux", "x86_64") => "linux-x86_64",
-        ("linux", "aarch64") => "linux-aarch64",
-        ("macos", "x86_64") => "macos-x86_64",
-        ("macos", "aarch64") => "macos-aarch64",
-        _ => {
+    let platform = match platform_for_target() {
+        Some(p) => p,
+        None => {
             eprintln!(
-                "cargo:warning=No pre-built library for {}-{}. Will download at runtime.",
-                target_os, target_arch
+                "cargo:warning=No pre-built library for this target. Will download at runtime."
             );
             return Ok(());
         }
@@ -61,42 +75,68 @@ fn download_library(lib_dir: &PathBuf) -> Result<(), Box<dyn std::error::Error>>
     let decoder = flate2::read::GzDecoder::new(&mut reader);
     let mut archive = tar::Archive::new(decoder);
 
+    // Removing the temp dir first matters: an interrupted build leaves its
+    // files behind, `create_dir_all` succeeds on an existing directory, and the
+    // next archive would unpack alongside the leftovers.
     let temp_dir = lib_dir.join(".tmp-extract-build");
+    fs::remove_dir_all(&temp_dir).ok();
     fs::create_dir_all(&temp_dir)?;
     archive.unpack(&temp_dir)?;
 
-    let entries: Vec<_> = fs::read_dir(&temp_dir)?
+    fs::create_dir_all(lib_dir)?;
+
+    // Nested layout first, flat root as the fallback, matching
+    // `setup.rs::flatten_extracted_archive`.
+    let nested: Vec<_> = fs::read_dir(&temp_dir)?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .collect();
 
-    fs::create_dir_all(lib_dir)?;
-
-    if let Some(extracted) = entries.first() {
+    let mut installed = false;
+    for extracted in &nested {
         let extracted_path = extracted.path();
-
-        // Move lib/* to lib_dir
-        let lib_subdir = extracted_path.join("lib");
-        if lib_subdir.exists() {
-            for entry in fs::read_dir(&lib_subdir)? {
-                let entry = entry?;
-                let dest = lib_dir.join(entry.file_name());
-                fs::copy(entry.path(), &dest)?;
+        if !extracted_path.join("lib").is_dir() {
+            continue;
+        }
+        for subdir in ["lib", "include"] {
+            let source = extracted_path.join(subdir);
+            if source.is_dir() {
+                copy_dir_files(&source, lib_dir)?;
             }
         }
+        installed = true;
+        break;
+    }
 
-        // Move include/* to lib_dir (headers)
-        let include_subdir = extracted_path.join("include");
-        if include_subdir.exists() {
-            for entry in fs::read_dir(&include_subdir)? {
-                let entry = entry?;
-                let dest = lib_dir.join(entry.file_name());
-                fs::copy(entry.path(), &dest)?;
-            }
-        }
+    // Some releases (e.g. macOS aarch64) ship files flat at the archive root.
+    // Before this branch existed, those archives copied nothing and the build
+    // still reported success.
+    if !installed && temp_dir.join(lib_name).exists() {
+        copy_dir_files(&temp_dir, lib_dir)?;
+        installed = true;
     }
 
     fs::remove_dir_all(&temp_dir).ok();
+
+    if !installed || !lib_dir.join(lib_name).exists() {
+        return Err(format!("archive from {} did not contain {}", url, lib_name).into());
+    }
+
+    // Stamp last, so a failed install is never certified as current.
+    write_install_stamp(lib_dir, &pkg_version, platform)?;
+    Ok(())
+}
+
+/// Copies every file directly inside `source` into `dest`, ignoring
+/// subdirectories.
+fn copy_dir_files(source: &Path, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        fs::copy(entry.path(), dest.join(entry.file_name()))?;
+    }
     Ok(())
 }
 
@@ -123,7 +163,22 @@ fn main() {
         return;
     };
 
-    if lib_dir.join(lib_name).exists() {
+    // `CHRONDB_LIB_DIR` points at a library the operator put there, usually a
+    // local build (CI does exactly this). It is not ours to judge or replace.
+    let operator_supplied = env::var("CHRONDB_LIB_DIR").is_ok();
+    let current = if operator_supplied {
+        lib_dir.join(lib_name).exists()
+    } else {
+        let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        match platform_for_target() {
+            Some(platform) => stamp_matches(&lib_dir, lib_name, &pkg_version, platform),
+            // Without a platform there is nothing to download, so whatever is
+            // already there is the only library we will ever have.
+            None => lib_dir.join(lib_name).exists(),
+        }
+    };
+
+    if current {
         eprintln!(
             "cargo:warning=ChronDB library already exists at {}",
             lib_dir.display()

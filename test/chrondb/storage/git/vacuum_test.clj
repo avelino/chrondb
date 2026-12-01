@@ -4,6 +4,7 @@
             [chrondb.storage.git.vacuum :as vacuum]
             [chrondb.storage.protocol :as protocol]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]])
   (:import [java.io File]))
 
@@ -333,8 +334,17 @@
       (with-redefs [vacuum/sample-loose (constantly 5)]
         (let [result (vacuum/maybe-auto-vacuum! repo)]
           (is (= :above-ceiling (:status result)))
-          (is (string? (:command result)))
-          (is (= 1280 (:loose-estimate result)))))
+          (is (= 1280 (:loose-estimate result)))
+          ;; This used to assert only `string?`, which a lie satisfies: the
+          ;; message told operators to run `chrondb vacuum <path>`, and no
+          ;; chrondb CLI has ever had a `vacuum` subcommand. An instruction
+          ;; is only useful if the command in it exists.
+          (is (str/starts-with? (:command result) "git ")
+              "the suggested command must be one that exists")
+          (is (not (str/includes? (:command result) "chrondb vacuum"))
+              "chrondb has no `vacuum` subcommand")
+          (is (str/includes? (:command result) (.getPath (.getDirectory repo)))
+              "the suggestion must name the repository to act on")))
       (testing "and it did not pack anything"
         (is (= 0 (:packs (vacuum/stats repo))))))))
 

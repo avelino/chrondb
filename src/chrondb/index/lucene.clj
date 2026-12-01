@@ -3,11 +3,11 @@
             [chrondb.storage.protocol :as storage]
             [clojure.string :as str]
             [chrondb.util.logging :as log])
-  (:import [org.apache.lucene.store Directory FSDirectory]
+  (:import [org.apache.lucene.store Directory FSDirectory LockObtainFailedException]
            [org.apache.lucene.analysis Analyzer]
            [org.apache.lucene.analysis.standard StandardAnalyzer]
            [org.apache.lucene.document Document StringField TextField Field$Store LongPoint DoublePoint NumericDocValuesField DoubleDocValuesField]
-           [org.apache.lucene.index IndexWriter IndexWriterConfig IndexWriterConfig$OpenMode DirectoryReader Term IndexNotFoundException]
+           [org.apache.lucene.index IndexWriter IndexWriterConfig IndexWriterConfig$OpenMode DirectoryReader Term IndexNotFoundException SegmentInfos]
            [org.apache.lucene.search IndexSearcher Query ScoreDoc TopDocs BooleanQuery$Builder BooleanClause$Occur MatchAllDocsQuery TermQuery WildcardQuery TermRangeQuery Sort SortField SortField$Type TopFieldCollector TopScoreDocCollector]
            [org.apache.lucene.queryparser.classic QueryParser ParseException]
            [java.nio.file Paths]))
@@ -345,29 +345,92 @@
     (reset! maintenance-task task)
     task))
 
+(def ^:private head-marker-key
+  "Commit userData key holding the storage head the index was built from."
+  "chrondb.head")
+
+(defn index-head
+  "The storage head the index in `directory` was last built from, or nil when
+  the index is empty or carries no marker.
+
+  Read from the Lucene commit rather than from memory, because the question is
+  asked by a process that has just started and has no memory of anything."
+  [^Directory directory]
+  (try
+    (when-let [infos (SegmentInfos/readLatestCommit directory)]
+      (get (.getUserData infos) head-marker-key))
+    (catch IndexNotFoundException _ nil)
+    (catch Exception e
+      (log/log-warn (str "Could not read the Lucene index marker: " (.getMessage e)))
+      nil)))
+
+(defn- rebuild-index!
+  "Replaces the whole index with `docs` in one Lucene commit, stamped with
+  `head`.
+
+  One commit, not one per document. The previous shape committed inside the
+  per-document path and reopened a DirectoryReader each time without closing
+  the old one, which made the pass quadratic in document count and left one
+  compound-file segment per document: a store of 211.150 documents produced
+  2.133 segment files a minute and never finished.
+
+  `deleteAll` instead of a delete per document also fixes a silent one: a
+  document removed from storage used to stay in the index forever, because
+  nothing ever looked for index entries that storage no longer had."
+  [^IndexWriter writer docs head]
+  (.deleteAll writer)
+  (let [indexed (reduce
+                 (fn [n doc]
+                   (if-let [doc-id (:id doc)]
+                     (try
+                       (.addDocument writer (create-lucene-doc doc nil))
+                       (inc n)
+                       (catch Exception e
+                         (log/log-error (str "Failed to index document '" doc-id "': " (.getMessage e)))
+                         n))
+                     n))
+                 0
+                 docs)]
+    ;; The marker goes into the same commit as the documents it describes, so a
+    ;; crash midway leaves both the old documents and the old marker.
+    (when head
+      (.setLiveCommitData writer (.entrySet (java.util.HashMap. {head-marker-key head}))))
+    (.commit writer)
+    indexed))
+
 (defn ensure-index-populated
   "Indexes existing documents from storage into the Lucene index.
-  Returns a future when run asynchronously."
+
+  `:head` is the storage head, from `chrondb.storage.git.core/head-commit-id`.
+  When it matches the marker the index already carries, the store has not moved
+  and the pass is skipped. A nil `:head` means the caller could not tell, and
+  the index is rebuilt: skipping on an unknown head would risk serving a stale
+  index forever.
+
+  Returns `{:status :up-to-date}` or `{:status :populated :indexed n}`, or a
+  future of one when run asynchronously."
   ([index storage branch]
    (ensure-index-populated index storage branch {:async? true}))
-  ([index storage branch {:keys [async?] :or {async? true}}]
+  ([index storage branch {:keys [async? head] :or {async? true}}]
    (let [branch-name (or branch "main")
          populate! (fn []
                      (try
-                       (log/log-info (str "Ensuring Lucene index is populated for branch '" branch-name "'."))
-                       (let [docs (->> (storage/get-documents-by-prefix storage "" branch-name)
-                                       (remove nil?)
-                                       (vec))]
-                         (log/log-info (str "Found " (count docs) " document(s) to index for branch '" branch-name "'."))
-                         (doseq [doc docs]
-                           (when-let [doc-id (:id doc)]
-                             (try
-                               (protocol/delete-document index doc-id)
-                               (protocol/index-document index doc)
-                               (catch Exception e
-                                 (log/log-error (str "Failed to index document '" doc-id "': " (.getMessage e)))))))
-                         (ensure-searcher-updated! index)
-                         (log/log-info (str "Lucene index population completed for branch '" branch-name "'.")))
+                       (let [current (index-head (:directory index))]
+                         (if (and head current (= head current))
+                           (do
+                             (log/log-info
+                              (str "Lucene index for branch '" branch-name
+                                   "' is already built from " head ", skipping population."))
+                             {:status :up-to-date :head head})
+                           (let [docs (->> (storage/get-documents-by-prefix storage "" branch-name)
+                                           (remove nil?)
+                                           (vec))]
+                             (log/log-info (str "Found " (count docs) " document(s) to index for branch '" branch-name "'."))
+                             (let [indexed (rebuild-index! (:writer index) docs head)]
+                               (ensure-searcher-updated! index)
+                               (log/log-info (str "Lucene index population completed for branch '" branch-name "': "
+                                                  indexed " document(s) indexed."))
+                               {:status :populated :indexed indexed :head head}))))
                        (catch Exception e
                          (log/log-error (str "Error populating Lucene index for branch '" branch-name "': " (.getMessage e)))
                          (throw e))))]
@@ -503,28 +566,53 @@
     (log/log-info "Lucene index closed.")))
 
 (defn create-lucene-index
-  "Creates a new instance of the LuceneIndex component."
+  "Creates a new instance of the LuceneIndex component, or nil on failure.
+
+  The `Directory` is opened before the writer and closed again when anything
+  after it fails. Returning nil while holding an open `Directory` leaked a
+  file handle on every failed open, and a caller that retries leaks one more
+  each time."
   [index-dir]
-  (try
-    (let [path (Paths/get index-dir (into-array String []))
-          _ (log/log-info (str "Opening/creating Lucene index directory at: " path))
-          directory (FSDirectory/open path)
-          ;; Use StandardAnalyzer for both normal and FTS
-          ;; We normalize terms manually during indexing and search
-          standard-analyzer (StandardAnalyzer.)
-          config (doto (IndexWriterConfig. standard-analyzer)
-                   (.setOpenMode IndexWriterConfig$OpenMode/CREATE_OR_APPEND))
-          writer (IndexWriter. directory config)
-          reader (try (DirectoryReader/open writer)
-                      (catch IndexNotFoundException _
-                        (log/log-warn "Creating new Lucene index, as none was found.")
-                        nil)
-                      (catch Exception e
-                        (log/log-error (str "Error opening initial DirectoryReader: " (.getMessage e)))
-                        nil))
-          searcher (when reader (IndexSearcher. reader))]
-      (log/log-info "LuceneIndex instance created with StandardAnalyzer and manual accent normalization.")
-      (->LuceneIndex directory standard-analyzer standard-analyzer writer (atom reader) (atom searcher)))
-    (catch Throwable e
-      (log/log-error (str "Failed to create LuceneIndex component in '" index-dir "': " (.getMessage e)))
-      nil)))
+  (let [path (Paths/get index-dir (into-array String []))
+        _ (log/log-info (str "Opening/creating Lucene index directory at: " path))
+        directory (try
+                    (FSDirectory/open path)
+                    (catch Throwable e
+                      (log/log-error (str "Failed to open the Lucene index directory '" index-dir
+                                          "': " (.getMessage e)))
+                      nil))]
+    (when directory
+      (try
+        (let [;; Use StandardAnalyzer for both normal and FTS
+              ;; We normalize terms manually during indexing and search
+              standard-analyzer (StandardAnalyzer.)
+              config (doto (IndexWriterConfig. standard-analyzer)
+                       (.setOpenMode IndexWriterConfig$OpenMode/CREATE_OR_APPEND))
+              writer (IndexWriter. directory config)
+              reader (try (DirectoryReader/open writer)
+                          (catch IndexNotFoundException _
+                            (log/log-warn "Creating new Lucene index, as none was found.")
+                            nil)
+                          (catch Exception e
+                            (log/log-error (str "Error opening initial DirectoryReader: " (.getMessage e)))
+                            nil))
+              searcher (when reader (IndexSearcher. reader))]
+          (log/log-info "LuceneIndex instance created with StandardAnalyzer and manual accent normalization.")
+          (->LuceneIndex directory standard-analyzer standard-analyzer writer (atom reader) (atom searcher)))
+        ;; Named on its own because every other failure here is a broken index
+        ;; and this one is a second process. Reporting it as "check that the
+        ;; path is writable" sent an operator looking at permissions for an
+        ;; hour while another ChronDB held the writer.
+        (catch LockObtainFailedException e
+          (log/log-error
+           (str "Another process holds the Lucene index writer at '" index-dir
+                "'. Lucene allows one writer per index, so a second ChronDB on "
+                "the same index path cannot open it. Find the holder with "
+                "`lsof +D " index-dir "`, or give each process its own index "
+                "path. Lucene reported: " (.getMessage e)))
+          (try (.close directory) (catch Exception _ nil))
+          nil)
+        (catch Throwable e
+          (log/log-error (str "Failed to create LuceneIndex component in '" index-dir "': " (.getMessage e)))
+          (try (.close directory) (catch Exception _ nil))
+          nil)))))

@@ -175,7 +175,9 @@
         health-checker (create-health-checker durable-storage index data-dir)
         _ (println "Health checker initialized")
         ;; Ensure index is populated with existing documents (in background)
-        _ (lucene/ensure-index-populated index base-storage "main")]
+        _ (lucene/ensure-index-populated
+           index base-storage "main"
+           {:head (git-core/head-commit-id base-storage "main")})]
     (start-servers durable-storage index
                    {:http-port (Integer/parseInt (:http-port options))
                     :redis-port (Integer/parseInt (:redis-port options))

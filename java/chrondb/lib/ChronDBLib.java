@@ -105,7 +105,10 @@ public final class ChronDBLib {
                 int handle = ((Number) result).intValue();
                 if (handle < 0) {
                     lastError = "Failed to open database at " + dp + " (index: " + ip + "). " +
-                        "Check that the paths are valid and writable.";
+                        "The cause is in the ChronDB log. The common ones are: another " +
+                        "process already holds the Lucene index writer (one writer per " +
+                        "index path; check with `lsof +D " + ip + "`), or the paths are " +
+                        "not writable.";
                 }
                 return handle;
             }
@@ -129,7 +132,9 @@ public final class ChronDBLib {
                 int handle = ((Number) result).intValue();
                 if (handle < 0) {
                     lastError = "Failed to open database at " + path + ". " +
-                        "Check that the path is valid and writable.";
+                        "The cause is in the ChronDB log. The common ones are: another " +
+                        "process already holds the Lucene index writer (one writer per " +
+                        "index path), or the path is not writable.";
                 }
                 return handle;
             }

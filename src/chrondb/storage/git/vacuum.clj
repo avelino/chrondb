@@ -264,7 +264,12 @@
         (let [estimate (* fanout (sample-loose repo))
               limit (ceiling repo)]
           (if (> estimate limit)
-            (let [command (str "chrondb vacuum " (.getPath (.getDirectory repo)))]
+            ;; Plain git, not a chrondb subcommand: no chrondb CLI has ever
+            ;; had a `vacuum` command, and an instruction naming one sent
+            ;; operators looking for something that does not exist.
+            ;; `gc --no-prune` is what `repack!` does through JGit: repack and
+            ;; drop the loose copies the new pack holds, deleting nothing.
+            (let [command (str "git --git-dir=" (.getPath (.getDirectory repo)) " gc --no-prune")]
               (log/log-warn
                (str "Skipping automatic vacuum: about " estimate " loose objects "
                     "exceeds chrondb.vacuum.ceiling of " limit ". "

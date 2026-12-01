@@ -64,26 +64,36 @@ fn get_platform() -> Option<&'static str> {
     }
 }
 
+// The stamp format is shared with `build.rs`, which compiles separately and so
+// cannot `use` anything from this crate.
+include!("install_stamp.rs");
+
+/// Whether the library already in `lib_dir` is the one this build wants.
+fn installed_stamp_matches(lib_dir: &Path, version: &str, platform: &str) -> bool {
+    stamp_matches(lib_dir, get_lib_name(), version, platform)
+}
+
 /// Checks if the library is already installed in the expected locations.
 fn library_exists() -> bool {
-    let lib_name = get_lib_name();
-
-    // Check CHRONDB_LIB_DIR env var
+    // `CHRONDB_LIB_DIR` points at a library the operator put there, usually a
+    // local build (CI does exactly this). It is not ours to judge or replace,
+    // so its presence is the whole test.
     if let Ok(dir) = env::var("CHRONDB_LIB_DIR") {
-        let path = PathBuf::from(dir).join(lib_name);
-        if path.exists() {
+        if PathBuf::from(dir).join(get_lib_name()).exists() {
             return true;
         }
     }
 
-    // Check ~/.chrondb/lib/
-    if let Some(home_lib) = chrondb_home_lib_dir() {
-        if home_lib.join(lib_name).exists() {
-            return true;
+    // The cache under ~/.chrondb/lib is ours, and we know what belongs in it.
+    match (chrondb_home_lib_dir(), get_platform()) {
+        (Some(home_lib), Some(platform)) => {
+            installed_stamp_matches(&home_lib, env!("CARGO_PKG_VERSION"), platform)
         }
+        // Without a platform there is nothing to download, so a library that
+        // is already there is the only one we will ever have.
+        (Some(home_lib), None) => home_lib.join(get_lib_name()).exists(),
+        (None, _) => false,
     }
-
-    false
 }
 
 /// Downloads the ChronDB native library to ~/.chrondb/lib/
@@ -118,8 +128,12 @@ fn download_library() -> std::result::Result<(), String> {
     let decoder = flate2::read::GzDecoder::new(&mut reader);
     let mut archive = tar::Archive::new(decoder);
 
-    // Extract to a temp dir first, then move files
+    // Extract to a temp dir first, then move files. Removing it first matters:
+    // an interrupted run leaves its files behind, `create_dir_all` succeeds on
+    // an existing directory, and the next archive would unpack alongside the
+    // leftovers.
     let temp_dir = lib_dir.join(".tmp-extract-runtime");
+    fs::remove_dir_all(&temp_dir).ok();
     fs::create_dir_all(&temp_dir).map_err(|e| format!("Failed to create temp directory: {}", e))?;
 
     archive
@@ -140,6 +154,11 @@ fn download_library() -> std::result::Result<(), String> {
         ));
     }
 
+    // Stamp last: a stamp without a verified library would certify a failed
+    // install as current and skip the download that would repair it.
+    write_install_stamp(&lib_dir, version, platform)
+        .map_err(|e| format!("Failed to record the installed version: {}", e))?;
+
     eprintln!("[chrondb] Library installed successfully!");
     Ok(())
 }
@@ -148,63 +167,57 @@ fn download_library() -> std::result::Result<(), String> {
 fn flatten_extracted_archive(temp_dir: &Path, lib_dir: &Path) -> std::result::Result<(), String> {
     fs::create_dir_all(lib_dir).map_err(|e| format!("Failed to create lib directory: {}", e))?;
 
-    // Some releases (e.g. macOS aarch64) ship files flat at the archive root
-    // instead of nested under a wrapping directory with lib/+include/.
-    if temp_dir.join(get_lib_name()).exists() {
-        for entry in
-            fs::read_dir(temp_dir).map_err(|e| format!("Failed to read temp directory: {}", e))?
-        {
-            let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let dest = lib_dir.join(entry.file_name());
-            fs::copy(entry.path(), &dest)
-                .map_err(|e| format!("Failed to copy {}: {}", entry.path().display(), e))?;
-        }
-        return Ok(());
-    }
-
-    // Find the extracted directory and flatten lib/ and include/ into lib_dir
-    let entries: Vec<_> = fs::read_dir(temp_dir)
+    // The nested layout is tried first, and the flat root only as a fallback.
+    // The other order looks equivalent and is not: a file left at the root by
+    // an interrupted run would win over the archive that was just unpacked
+    // beside it, reinstalling the stale copy under a success message.
+    let nested: Vec<_> = fs::read_dir(temp_dir)
         .map_err(|e| format!("Failed to read temp directory: {}", e))?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .collect();
 
-    if let Some(extracted) = entries.first() {
+    for extracted in &nested {
         let extracted_path = extracted.path();
-
-        // Move lib/* to lib_dir
-        let lib_subdir = extracted_path.join("lib");
-        if lib_subdir.exists() {
-            for entry in fs::read_dir(&lib_subdir)
-                .map_err(|e| format!("Failed to read lib subdir: {}", e))?
-            {
-                let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-                let dest = lib_dir.join(entry.file_name());
-                fs::copy(entry.path(), &dest)
-                    .map_err(|e| format!("Failed to copy {}: {}", entry.path().display(), e))?;
-            }
+        // `lib/` is what makes a directory the archive's wrapper rather than
+        // some other leftover, so a directory without one is not it.
+        if !extracted_path.join("lib").is_dir() {
+            continue;
         }
-
-        // Move include/* to lib_dir (headers)
-        let include_subdir = extracted_path.join("include");
-        if include_subdir.exists() {
-            for entry in fs::read_dir(&include_subdir)
-                .map_err(|e| format!("Failed to read include subdir: {}", e))?
-            {
-                let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-                let dest = lib_dir.join(entry.file_name());
-                fs::copy(entry.path(), &dest)
-                    .map_err(|e| format!("Failed to copy {}: {}", entry.path().display(), e))?;
+        for subdir in ["lib", "include"] {
+            let source = extracted_path.join(subdir);
+            if !source.is_dir() {
+                continue;
             }
+            copy_dir_files(&source, lib_dir)?;
         }
-
-        Ok(())
-    } else {
-        Err("Archive did not contain expected directory structure".to_string())
+        return Ok(());
     }
+
+    // Some releases (e.g. macOS aarch64) ship files flat at the archive root
+    // instead of nested under a wrapping directory with lib/+include/.
+    if temp_dir.join(get_lib_name()).exists() {
+        copy_dir_files(temp_dir, lib_dir)?;
+        return Ok(());
+    }
+
+    Err("Archive did not contain expected directory structure".to_string())
+}
+
+/// Copies every file directly inside `source` into `dest`, ignoring
+/// subdirectories.
+fn copy_dir_files(source: &Path, dest: &Path) -> std::result::Result<(), String> {
+    for entry in
+        fs::read_dir(source).map_err(|e| format!("Failed to read {}: {}", source.display(), e))?
+    {
+        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        fs::copy(entry.path(), dest.join(entry.file_name()))
+            .map_err(|e| format!("Failed to copy {}: {}", entry.path().display(), e))?;
+    }
+    Ok(())
 }
 
 /// Ensures the native library is installed.
@@ -458,6 +471,114 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got {:?}", result);
         assert!(lib_dir.path().join(get_lib_name()).exists());
         assert!(lib_dir.path().join("libchrondb.h").exists());
+    }
+
+    /// The bug this pins: an interrupted download leaves its temp directory
+    /// behind, the next run unpacks the real archive *alongside* that
+    /// leftover, and the flat-root branch used to win and reinstall the stale
+    /// file while still printing "Library installed successfully!".
+    #[test]
+    fn nested_layout_wins_over_a_leftover_file_at_the_temp_root() {
+        let temp_dir = TempDir::new().unwrap();
+        let lib_dir = TempDir::new().unwrap();
+
+        // The leftover from the interrupted run.
+        fs::write(temp_dir.path().join(get_lib_name()), b"stale").unwrap();
+        // The archive that was just unpacked next to it.
+        let wrapping = temp_dir.path().join("chrondb-macos-aarch64");
+        let lib_subdir = wrapping.join("lib");
+        fs::create_dir_all(&lib_subdir).unwrap();
+        fs::write(lib_subdir.join(get_lib_name()), b"fresh").unwrap();
+
+        flatten_extracted_archive(temp_dir.path(), lib_dir.path()).unwrap();
+
+        let installed = fs::read(lib_dir.path().join(get_lib_name())).unwrap();
+        assert_eq!(
+            installed, b"fresh",
+            "the leftover at the temp root was installed instead of the archive"
+        );
+    }
+
+    /// Nothing identifies the installed library, so raising the crate version
+    /// left the previous library loading forever. A consumer upgraded to 0.3.0
+    /// and kept running a 0.2.x library for six weeks.
+    #[test]
+    fn an_install_without_a_stamp_counts_as_stale() {
+        let lib_dir = TempDir::new().unwrap();
+        File::create(lib_dir.path().join(get_lib_name())).unwrap();
+
+        assert!(
+            !installed_stamp_matches(lib_dir.path(), "0.3.0", "macos-aarch64"),
+            "a library with no stamp must not pass as current"
+        );
+    }
+
+    #[test]
+    fn a_stamp_from_another_version_counts_as_stale() {
+        let lib_dir = TempDir::new().unwrap();
+        File::create(lib_dir.path().join(get_lib_name())).unwrap();
+        write_install_stamp(lib_dir.path(), "0.2.3", "macos-aarch64").unwrap();
+
+        assert!(!installed_stamp_matches(
+            lib_dir.path(),
+            "0.3.0",
+            "macos-aarch64"
+        ));
+    }
+
+    /// The same version built for another platform is a different artifact, and
+    /// the stamp has to say so or a moved cache directory installs the wrong one.
+    #[test]
+    fn a_stamp_from_another_platform_counts_as_stale() {
+        let lib_dir = TempDir::new().unwrap();
+        File::create(lib_dir.path().join(get_lib_name())).unwrap();
+        write_install_stamp(lib_dir.path(), "0.3.0", "linux-x86_64").unwrap();
+
+        assert!(!installed_stamp_matches(
+            lib_dir.path(),
+            "0.3.0",
+            "macos-aarch64"
+        ));
+    }
+
+    #[test]
+    fn a_matching_stamp_counts_as_current() {
+        let lib_dir = TempDir::new().unwrap();
+        File::create(lib_dir.path().join(get_lib_name())).unwrap();
+        write_install_stamp(lib_dir.path(), "0.3.0", "macos-aarch64").unwrap();
+
+        assert!(installed_stamp_matches(
+            lib_dir.path(),
+            "0.3.0",
+            "macos-aarch64"
+        ));
+    }
+
+    /// `-dev` resolves to the rolling `latest` release, which moves under the
+    /// same label. A stamp cannot prove that copy is current, so it never does.
+    #[test]
+    fn a_dev_version_is_always_stale() {
+        let lib_dir = TempDir::new().unwrap();
+        File::create(lib_dir.path().join(get_lib_name())).unwrap();
+        write_install_stamp(lib_dir.path(), "0.3.1-dev.abc1234", "macos-aarch64").unwrap();
+
+        assert!(
+            !installed_stamp_matches(lib_dir.path(), "0.3.1-dev.abc1234", "macos-aarch64"),
+            "a rolling `latest` build can never be certified as current"
+        );
+    }
+
+    /// A stamp is worthless without the library it describes.
+    #[test]
+    fn a_stamp_without_the_library_counts_as_stale() {
+        let lib_dir = TempDir::new().unwrap();
+        write_install_stamp(lib_dir.path(), "0.3.0", "macos-aarch64").unwrap();
+
+        assert!(!installed_stamp_matches(
+            lib_dir.path(),
+            "0.3.0",
+            "macos-aarch64"
+        ));
     }
 
     #[test]

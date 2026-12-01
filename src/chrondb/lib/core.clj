@@ -84,7 +84,12 @@
                           (git/create-git-storage data-path))
                 idx (lucene/create-lucene-index index-path)]
             (when (and storage idx)
-              (lucene/ensure-index-populated idx storage nil {:async? false})
+              ;; The head is what makes this cheap: an index already built from
+              ;; it needs one ref lookup instead of a full re-index. Before this
+              ;; every open rebuilt the whole index, and on a store of 211.150
+              ;; documents the call never returned.
+              (lucene/ensure-index-populated
+               idx storage nil {:async? false :head (git/head-commit-id storage nil)})
               (swap! instance-registry assoc registry-key
                      {:storage storage :index idx :ref-count 1}))
             {:storage storage :index idx :reused false}))))))
