@@ -32,11 +32,30 @@
 (defonce ^:private instance-registry (atom {}))
 (defonce ^:private instance-lock (Object.))
 
-;; Disable logging by default for library usage.
-;; Enable with CHRONDB_DB_LOGS=1 for debugging.
+;; A library caller gets no logging unless it asks for it. This runs at
+;; namespace load, which under GraalVM native-image is image build time, and
+;; that is harmless here: the answer does not depend on the machine.
 (defonce ^:private _init-logging
-  (let [logs-enabled? (= "1" (System/getenv "CHRONDB_DB_LOGS"))]
-    (log/init! {:min-level (if logs-enabled? :info :off)})))
+  (log/init! {:min-level :off}))
+
+(defn- env-logging-initializer
+  "A delay that turns logging on when `CHRONDB_DB_LOGS` is exactly `1`, read
+  through `getenv`.
+
+  A delay, and the laziness is the fix rather than a matter of style. The read
+  used to sit beside the line above, so the shared library was built with the
+  build machine's environment baked into it, where the flag was unset. The
+  dylib then ignored the flag forever, which is how a failing `open` came to
+  tell its caller to go read the ChronDB log while nothing could turn that log
+  on. Deferring the read to the first library call puts it back in the
+  caller's process, which is the only place the caller's environment exists."
+  [getenv]
+  (delay
+    (when (= "1" (getenv "CHRONDB_DB_LOGS"))
+      (log/init! {:min-level :info}))))
+
+(defonce ^:private logging-from-env
+  (env-logging-initializer #(System/getenv %)))
 
 (defn- git-repo-exists?
   "Checks if a bare Git repository already exists at the given path.
@@ -84,12 +103,12 @@
                           (git/create-git-storage data-path))
                 idx (lucene/create-lucene-index index-path)]
             (when (and storage idx)
-              ;; The head is what makes this cheap: an index already built from
-              ;; it needs one ref lookup instead of a full re-index. Before this
-              ;; every open rebuilt the whole index, and on a store of 211.150
-              ;; documents the call never returned.
-              (lucene/ensure-index-populated
-               idx storage nil {:async? false :head (git/head-commit-id storage nil)})
+              ;; Synchronous: a caller that just opened a store expects to be
+              ;; able to search it. The whole 21.013-document audit store
+              ;; rebuilds in 1,3 s, so this is cheap enough to pay on every
+              ;; open. It was not always: committing once per document made the
+              ;; pass quadratic and it never returned.
+              (lucene/ensure-index-populated idx storage nil {:async? false})
               (swap! instance-registry assoc registry-key
                      {:storage storage :index idx :ref-count 1}))
             {:storage storage :index idx :reused false}))))))
@@ -131,6 +150,9 @@
    Returns a handle (>= 0) on success, or -1 on error."
   [data-path index-path]
   (try
+    ;; Every other entry point needs a handle, and a handle comes from here,
+    ;; so forcing it once on this path covers the whole library.
+    @logging-from-env
     (let [{:keys [storage index]} (get-or-create-instance! data-path index-path)]
       (if (and storage index)
         (let [handle (.getAndIncrement ^AtomicInteger handle-counter)]

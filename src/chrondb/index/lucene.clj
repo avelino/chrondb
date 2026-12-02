@@ -7,7 +7,7 @@
            [org.apache.lucene.analysis Analyzer]
            [org.apache.lucene.analysis.standard StandardAnalyzer]
            [org.apache.lucene.document Document StringField TextField Field$Store LongPoint DoublePoint NumericDocValuesField DoubleDocValuesField]
-           [org.apache.lucene.index IndexWriter IndexWriterConfig IndexWriterConfig$OpenMode DirectoryReader Term IndexNotFoundException SegmentInfos]
+           [org.apache.lucene.index IndexWriter IndexWriterConfig IndexWriterConfig$OpenMode DirectoryReader Term IndexNotFoundException]
            [org.apache.lucene.search IndexSearcher Query ScoreDoc TopDocs BooleanQuery$Builder BooleanClause$Occur MatchAllDocsQuery TermQuery WildcardQuery TermRangeQuery Sort SortField SortField$Type TopFieldCollector TopScoreDocCollector]
            [org.apache.lucene.queryparser.classic QueryParser ParseException]
            [java.nio.file Paths]))
@@ -345,39 +345,20 @@
     (reset! maintenance-task task)
     task))
 
-(def ^:private head-marker-key
-  "Commit userData key holding the storage head the index was built from."
-  "chrondb.head")
-
-(defn index-head
-  "The storage head the index in `directory` was last built from, or nil when
-  the index is empty or carries no marker.
-
-  Read from the Lucene commit rather than from memory, because the question is
-  asked by a process that has just started and has no memory of anything."
-  [^Directory directory]
-  (try
-    (when-let [infos (SegmentInfos/readLatestCommit directory)]
-      (get (.getUserData infos) head-marker-key))
-    (catch IndexNotFoundException _ nil)
-    (catch Exception e
-      (log/log-warn (str "Could not read the Lucene index marker: " (.getMessage e)))
-      nil)))
-
 (defn- rebuild-index!
-  "Replaces the whole index with `docs` in one Lucene commit, stamped with
-  `head`.
+  "Replaces the whole index with `docs` in one Lucene commit.
 
   One commit, not one per document. The previous shape committed inside the
   per-document path and reopened a DirectoryReader each time without closing
   the old one, which made the pass quadratic in document count and left one
-  compound-file segment per document: a store of 211.150 documents produced
-  2.133 segment files a minute and never finished.
+  compound-file segment per document: a store of 21.013 documents produced
+  2.133 segment files a minute and never finished. The same store now rebuilds
+  in 1,3 s into 5 files.
 
   `deleteAll` instead of a delete per document also fixes a silent one: a
   document removed from storage used to stay in the index forever, because
   nothing ever looked for index entries that storage no longer had."
-  [^IndexWriter writer docs head]
+  [^IndexWriter writer docs]
   (.deleteAll writer)
   (let [indexed (reduce
                  (fn [n doc]
@@ -391,46 +372,41 @@
                      n))
                  0
                  docs)]
-    ;; The marker goes into the same commit as the documents it describes, so a
-    ;; crash midway leaves both the old documents and the old marker.
-    (when head
-      (.setLiveCommitData writer (.entrySet (java.util.HashMap. {head-marker-key head}))))
     (.commit writer)
     indexed))
 
 (defn ensure-index-populated
-  "Indexes existing documents from storage into the Lucene index.
+  "Rebuilds the Lucene index for `branch` from everything storage holds.
 
-  `:head` is the storage head, from `chrondb.storage.git.core/head-commit-id`.
-  When it matches the marker the index already carries, the store has not moved
-  and the pass is skipped. A nil `:head` means the caller could not tell, and
-  the index is rebuilt: skipping on an unknown head would risk serving a stale
-  index forever.
+  Rebuilds unconditionally, and that is a deliberate choice rather than a
+  missing optimization. A commit marker used to let a matching storage head
+  skip the pass, but opening a store writes to it (an audit entry, a cache
+  update), so by the next open the head had already moved past the marker and
+  the skip never happened once. It cost a `SegmentInfos` read on the open path
+  that broke the GraalVM native build outright, in exchange for a saving that
+  never arrived. The whole 21.013-document store rebuilds in 1,3 s.
 
-  Returns `{:status :up-to-date}` or `{:status :populated :indexed n}`, or a
-  future of one when run asynchronously."
+  Should a store grow large enough for that to matter, the answer is
+  incremental indexing, indexing only what the git diff between two commits
+  touched, not a marker that compares them.
+
+  Returns `{:status :populated :indexed n}`, or a future of one when run
+  asynchronously."
   ([index storage branch]
    (ensure-index-populated index storage branch {:async? true}))
-  ([index storage branch {:keys [async? head] :or {async? true}}]
+  ([index storage branch {:keys [async?] :or {async? true}}]
    (let [branch-name (or branch "main")
          populate! (fn []
                      (try
-                       (let [current (index-head (:directory index))]
-                         (if (and head current (= head current))
-                           (do
-                             (log/log-info
-                              (str "Lucene index for branch '" branch-name
-                                   "' is already built from " head ", skipping population."))
-                             {:status :up-to-date :head head})
-                           (let [docs (->> (storage/get-documents-by-prefix storage "" branch-name)
-                                           (remove nil?)
-                                           (vec))]
-                             (log/log-info (str "Found " (count docs) " document(s) to index for branch '" branch-name "'."))
-                             (let [indexed (rebuild-index! (:writer index) docs head)]
-                               (ensure-searcher-updated! index)
-                               (log/log-info (str "Lucene index population completed for branch '" branch-name "': "
-                                                  indexed " document(s) indexed."))
-                               {:status :populated :indexed indexed :head head}))))
+                       (let [docs (->> (storage/get-documents-by-prefix storage "" branch-name)
+                                       (remove nil?)
+                                       (vec))]
+                         (log/log-info (str "Found " (count docs) " document(s) to index for branch '" branch-name "'."))
+                         (let [indexed (rebuild-index! (:writer index) docs)]
+                           (ensure-searcher-updated! index)
+                           (log/log-info (str "Lucene index population completed for branch '" branch-name "': "
+                                              indexed " document(s) indexed."))
+                           {:status :populated :indexed indexed}))
                        (catch Exception e
                          (log/log-error (str "Error populating Lucene index for branch '" branch-name "': " (.getMessage e)))
                          (throw e))))]

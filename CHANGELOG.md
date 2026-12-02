@@ -12,24 +12,27 @@ and worth reading, not because you could ever have run them.
 
 0.3.0 is the first release of this project you can install by version.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-01
 
 ### Fixed
 
-- Opening a store no longer re-indexes documents that are already indexed. A
-  Lucene commit now records the storage head the index was built from, and a
-  pass whose head still matches is skipped after one ref lookup. Before this,
-  every process that opened a store rebuilt the whole index: on a store of
-  211.150 documents the pass wrote 2.133 Lucene segments a minute, grew the
-  index from 98 MB to 332 MB, and never finished, so `open` never returned and
-  the service never bound its port.
-- Index population writes one Lucene commit instead of one per document, and no
-  longer reopens a `DirectoryReader` per document without closing the previous
-  one. That reader leak is what made the pass quadratic in document count and
-  pinned deleted segments on disk.
+- Opening a store finishes. Index population writes one Lucene commit instead
+  of one per document, and no longer reopens a `DirectoryReader` per document
+  without closing the previous one. That reader leak made the pass quadratic in
+  document count: on a store of 21.013 documents it wrote 2.133 Lucene segments
+  a minute, grew the index from 98 MB to 332 MB across 58.629 files, and never
+  finished, so `open` never returned and the service never bound its port. The
+  same store now rebuilds in 1,3 s into 5 files.
 - Index population replaces the index rather than updating it document by
   document, so a document deleted from storage no longer stays in the index
   forever.
+- `CHRONDB_DB_LOGS=1` turns logging on in the shared library again. The flag
+  was read when the namespace loaded, and under GraalVM native-image that is
+  when the image is built, so the dylib shipped with the build machine's answer
+  baked in and nothing in the caller's environment could change it. The read
+  now waits for the first library call. This is what made the failure above so
+  expensive to find: the error told the caller to go check the ChronDB log,
+  while no value anyone could set would write one.
 - A failed `create-lucene-index` closes the `Directory` it opened. Each failed
   open used to leak a file handle, and a caller that retried leaked one per
   attempt.
@@ -56,11 +59,15 @@ and worth reading, not because you could ever have run them.
 
 ### Changed
 
-- `ensure-index-populated` takes a `:head` option and returns
-  `{:status :up-to-date}` or `{:status :populated :indexed n}`. A nil `:head`
-  rebuilds, so a storage that cannot report one keeps the previous behavior.
-- `chrondb.storage.git.core/head-commit-id` returns the commit id a branch
-  points at, which summarises the whole content of a store in one string.
+- `ensure-index-populated` returns `{:status :populated :indexed n}` and
+  rebuilds unconditionally. An earlier attempt at this release recorded the
+  storage head in a Lucene commit and skipped a pass whose head still matched,
+  but opening a store writes to it, so by the next open the head had already
+  moved past the marker and the skip never happened once. It cost a
+  `SegmentInfos` read on the open path that broke the GraalVM native library
+  outright, where the call surfaced as an `Error` rather than an `Exception` and
+  took every `open` down with it. A store large enough for the rebuild to hurt
+  wants incremental indexing from the git diff, not a marker.
 - `docs/operations.md` and `docs/troubleshooting.md` no longer document
   `--command compact` or `--command remove-branch`. No `--command` option has
   ever existed. The compaction guidance also dropped `git gc --aggressive`,
