@@ -25,6 +25,7 @@ concurrency:
 jobs:
   build-native-lib:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     name: "Build libchrondb on ${{ matrix.os }}"
     strategy:
       matrix:
@@ -70,6 +71,7 @@ jobs:
   test-rust-sdk:
     needs: build-native-lib
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     name: "Test Rust SDK"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,6 +109,7 @@ jobs:
   build-uniffi:
     needs: test-rust-sdk
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     name: "Build UniFFI bindings"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,6 +159,7 @@ jobs:
   test-python:
     needs: [build-native-lib, build-uniffi]
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     name: "Test Python (UniFFI)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -182,7 +186,7 @@ jobs:
           restore-keys: pip-
 
       - name: Install dependencies
-        run: pip install pytest
+        run: pip install pytest pytest-timeout
 
       - name: Setup Python package
         working-directory: bindings/python
@@ -203,11 +207,14 @@ jobs:
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/target:${{ github.workspace }}/bindings/python/chrondb/_generated:${{ github.workspace }}/bindings/python/chrondb/lib
           CHRONDB_LIB_DIR: ${{ github.workspace }}/bindings/python/chrondb/lib
-        run: pytest tests/ -v
+        # thread method: the signal method cannot interrupt a hung native call.
+        # 180s is 3x the normal 60s handle teardown.
+        run: pytest tests/ -v --timeout=180 --timeout-method=thread
 
   test-ruby:
     needs: [build-native-lib, build-uniffi]
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     name: "Test Ruby (UniFFI)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -247,11 +254,14 @@ jobs:
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/target:${{ github.workspace }}/bindings/ruby/lib
           CHRONDB_LIB_DIR: ${{ github.workspace }}/bindings/ruby/lib
-        run: ruby test/test_chrondb.rb
+        # The ffi binding holds the GVL in native calls, so no in-process watchdog fires.
+        # timeout fails the step in 8 min; --verbose names the test that hung.
+        run: timeout --kill-after=10s 8m ruby test/test_chrondb.rb --verbose
 
   test-node:
     needs: build-native-lib
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     name: "Test Node.js (NAPI-RS)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -301,6 +311,7 @@ jobs:
   test-swift:
     needs: [build-native-lib, build-uniffi]
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     name: "Test Swift (UniFFI)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -331,6 +342,7 @@ jobs:
   test-kotlin:
     needs: build-native-lib
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     name: "Test Kotlin (JVM)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -363,6 +375,7 @@ jobs:
   test-dart:
     needs: build-native-lib
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     name: "Test Dart (FFI)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -402,6 +415,7 @@ jobs:
   test-go:
     needs: build-native-lib
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     name: "Test Go (cgo)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
