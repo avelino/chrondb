@@ -15,6 +15,7 @@ concurrency:
 jobs:
   coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       JAVA_OPTS: "-XX:+UseG1GC -Xmx3g -Xms1g"
     steps:
