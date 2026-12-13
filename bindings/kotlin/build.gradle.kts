@@ -1,5 +1,5 @@
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
 }
 
 group = "run.avelino.chrondb"
@@ -11,7 +11,7 @@ repositories {
 
 dependencies {
     // ChronDB runs on the JVM — use Clojure interop directly, no FFI needed
-    implementation("org.clojure:clojure:1.12.7")
+    implementation("org.clojure:clojure:1.12.8")
     implementation("org.json:json:20260814")
 
     // ChronDB uberjar (added to classpath at runtime or via local file)
